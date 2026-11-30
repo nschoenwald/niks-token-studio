@@ -1,5 +1,9 @@
 # Changelog
 
+## 14.6.2
+
+- Verified with Foundry 14.371. Nothing else changes.
+
 ## 14.6.1
 
 - **Ring preview stays in place when resizing:** in Dynamic Token Ring mode, making the Token Studio window wider or narrower could leave the ring preview behind, so the art looked shifted inside the ring. The ring now follows the preview. The saved token was never affected.
