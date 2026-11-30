@@ -1,5 +1,8 @@
 # Nik's Token Studio
 
+[![Latest Downloads](https://img.shields.io/github/downloads/nschoenwald/niks-token-studio/latest/module.zip?label=latest%20downloads)](https://github.com/nschoenwald/niks-token-studio/releases/latest)
+[![Total Downloads](https://img.shields.io/github/downloads/nschoenwald/niks-token-studio/module.zip?label=total%20downloads)](https://github.com/nschoenwald/niks-token-studio/releases)
+
 A [Foundry VTT](https://foundryvtt.com/) module for D&D 5e that turns any portrait into a framed token or a cropped portrait without leaving Foundry. Position and scale the art, pick a frame, erase backgrounds, let parts of the art break out of the frame, and save the result straight to the actor.
 
 > A fork of [Phil's Token Studio](https://github.com/PhilsModules/phils-token-studio) by **Phil**, maintained for Foundry VTT V14 and D&D 5e 6.1.
