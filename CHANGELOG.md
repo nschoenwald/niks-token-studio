@@ -1,5 +1,9 @@
 # Changelog
 
+## 14.7.0
+
+- **Overwrite or save a new file:** when a token of the portrait is already saved, **Save Token** asks whether to overwrite it or save a new file with the next number (for example `Goblin Boss-token-2.webp` after `Goblin Boss-token-1.webp`). Overwrite replaces the file the actor's token uses, or the newest one, and every player sees the new image right away. Closing the dialog saves nothing.
+
 ## 14.6.2
 
 - Verified with Foundry 14.371. Nothing else changes.

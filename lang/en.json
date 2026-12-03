@@ -87,6 +87,10 @@
     "TokenSaveFailed": "The token could not be saved.",
     "TokenSaved": "Token saved: {path}",
     "TokenSavedFallback": "Token saved to the storage folder, because the portrait's folder can't be used: {path}",
+    "TokenExistsTitle": "Token Already Saved",
+    "TokenExistsContent": "This portrait already has a token: {existing}. Overwrite it, or save a new file as {next}?",
+    "TokenOverwrite": "Overwrite",
+    "TokenSaveNew": "Save as New File",
     "AvatarSaveFailed": "The portrait could not be saved.",
     "settings": {
       "tokenLocation": {

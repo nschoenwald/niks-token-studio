@@ -112,21 +112,61 @@ export function tokenBaseName(src, fallback) {
 }
 
 /**
- * The next free number for `<base>-token-<number>` files in a folder. Browsing also checks that the folder can be
- * read, so a failure here means the folder can't be used.
+ * The `<base>-token-<number>` files in a folder, by number. Browsing also checks that the folder can be read, so a
+ * failure here means the folder can't be used.
  * @param {StorageTarget} target
  * @param {string} base
- * @returns {Promise<number>}
+ * @returns {Promise<Map<number, string>>} File name (decoded) by number.
  */
-export async function nextTokenNumber(target, base) {
+export async function tokenFiles(target, base) {
     const result = await filePicker().browse(target.source, target.path, target.bucket ? { bucket: target.bucket } : {});
-    const pattern = new RegExp(`^${escapeRegExp(base)}-token-(\\d+)\\.[^.]+$`, "i");
-    let highest = 0;
+    const files = new Map();
     for (const file of result?.files ?? []) {
-        const match = decodePath(file.split(/[?#]/)[0].split("/").pop()).match(pattern);
-        if (match) highest = Math.max(highest, Number(match[1]));
+        const name = fileName(file);
+        const number = tokenNumber(name, base);
+        if (number) files.set(number, name);
     }
-    return highest + 1;
+    return files;
+}
+
+/**
+ * The number of a `<base>-token-<number>.<ext>` file name, or null for other names.
+ * @param {string} name
+ * @param {string} base
+ * @returns {number|null}
+ */
+export function tokenNumber(name, base) {
+    const match = name.match(new RegExp(`^${escapeRegExp(base)}-token-(\\d+)\\.[^.]+$`, "i"));
+    return match ? Number(match[1]) : null;
+}
+
+/**
+ * The decoded file name of a path or URL, without query or hash.
+ * @param {string} src
+ * @returns {string}
+ */
+export function fileName(src) {
+    return decodePath((src ?? "").split(/[?#]/)[0].split("/").pop() ?? "");
+}
+
+/**
+ * Whether two storage targets are the same folder.
+ * @param {StorageTarget|null} a
+ * @param {StorageTarget|null} b
+ * @returns {boolean}
+ */
+export function sameFolder(a, b) {
+    return !!a && !!b && (a.source === b.source) && ((a.bucket ?? null) === (b.bucket ?? null)) && (a.path === b.path);
+}
+
+/**
+ * A path with a fresh `?nts=<time>` query, for a file that was overwritten in place: the changed path makes every
+ * client load the new image instead of the cached one. An earlier query is replaced.
+ * @param {string} path
+ * @returns {string}
+ */
+export function withVersion(path) {
+    return `${path.split(/[?#]/)[0]}?nts=${Date.now()}`;
 }
 
 /**

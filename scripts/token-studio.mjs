@@ -1,7 +1,10 @@
 import { MODULE_ID, BUILTIN_FRAMES, DEFAULT_FRAME } from "./const.mjs";
 import { loadImage, originalSize, setSourceScale, sourceScale, withCacheBuster } from "./image-loader.mjs";
 import { renderRing, ringToCanvasRatio } from "./ring-preview.mjs";
-import { ensureFolder, nextTokenNumber, parseLocation, storageFolder, tokenBaseName, uploadTo } from "./storage.mjs";
+import {
+    ensureFolder, fileName, parseLocation, sameFolder, storageFolder, tokenBaseName, tokenFiles, tokenNumber, uploadTo,
+    withVersion
+} from "./storage.mjs";
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
 const LOG = "Nik's Token Studio |";
@@ -2485,7 +2488,9 @@ export class QuickTokenStudio extends HandlebarsApplicationMixin(ApplicationV2) 
             this.drawTokenSandwich(tempCtx, true);
 
             const blob = await new Promise(resolve => tempC.toBlob(resolve, "image/webp", 0.9));
-            const { path: result, fallback } = await this._uploadToken(blob);
+            const saved = await this._uploadToken(blob);
+            if (!saved) return; // Cancelled in the overwrite dialog
+            const { path: result, fallback } = saved;
             
             // Update Prototype & Active Tokens
             const updates = {
@@ -2557,8 +2562,8 @@ export class QuickTokenStudio extends HandlebarsApplicationMixin(ApplicationV2) 
             // Save state but don't close
             await this.actor.setFlag(MODULE_ID, "lastState", this.uiState);
 
-            let shownPath = result;
-            try { shownPath = decodeURIComponent(result); } catch { /* keep as stored */ }
+            let shownPath = result.split("?")[0];
+            try { shownPath = decodeURIComponent(shownPath); } catch { /* keep as stored */ }
             ui.notifications.info(loc(fallback ? "TokenSavedFallback" : "TokenSaved", { path: shownPath }));
             
         } catch (err) {
@@ -2764,9 +2769,11 @@ export class QuickTokenStudio extends HandlebarsApplicationMixin(ApplicationV2) 
     /**
      * Upload a finished token as `<portrait name>-token-<number>.webp`, next to the actor's portrait when the
      * "Token Location" setting asks for it and that folder can be used, otherwise in the storage folder.
+     * When the folder already has tokens of this portrait, asks whether to overwrite one or save a new number.
      * @param {Blob} blob
-     * @returns {Promise<{path: string, fallback: boolean}>} The stored path, and whether it went to the storage folder
-     *                                                       although the setting asked for the portrait's folder.
+     * @returns {Promise<{path: string, fallback: boolean}|null>} The stored path, and whether it went to the storage
+     *                                                            folder although the setting asked for the portrait's
+     *                                                            folder. Null when the user cancelled.
      */
     async _uploadToken(blob) {
         const portrait = this.actor.img;
@@ -2781,18 +2788,74 @@ export class QuickTokenStudio extends HandlebarsApplicationMixin(ApplicationV2) 
 
         let lastError;
         for (const { target, create } of targets) {
+            let existing;
             try {
                 if (create) await ensureFolder(target);
-                const number = await nextTokenNumber(target, base);
-                const file = new File([blob], `${base}-token-${number}.webp`, { type: "image/webp" });
-                const path = await uploadTo(target, file);
-                return { path, fallback: wantsPortraitFolder && create };
+                existing = await tokenFiles(target, base);
             } catch (err) {
                 lastError = err;
                 console.warn(`${LOG} Could not save the token in ${target.source}:${target.path || "/"}, trying the next folder.`, err);
+                continue;
             }
+
+            let number = Math.max(0, ...existing.keys()) + 1;
+            let overwrite = false;
+            const replaceable = this._replaceableToken(existing, base, target);
+            if (replaceable) {
+                const choice = await this._askOverwriteToken(existing.get(replaceable), `${base}-token-${number}.webp`);
+                if (!choice) return null;
+                if (choice === "overwrite") {
+                    number = replaceable;
+                    overwrite = true;
+                }
+            }
+
+            // Upload errors aren't caught here: after the user chose a file, quietly saving elsewhere would surprise
+            const file = new File([blob], `${base}-token-${number}.webp`, { type: "image/webp" });
+            const path = await uploadTo(target, file);
+            return { path: overwrite ? withVersion(path) : path, fallback: wantsPortraitFolder && create };
         }
         throw lastError;
+    }
+
+    /**
+     * The token file a save could overwrite: the one the actor's prototype token uses when it is one of `existing`,
+     * otherwise the highest number. Only WebP files, since the new token is saved as WebP under the same name.
+     * @param {Map<number, string>} existing  From `tokenFiles`.
+     * @param {string} base
+     * @param {object} target                 The folder `existing` is in.
+     * @returns {number|null}
+     */
+    _replaceableToken(existing, base, target) {
+        const isWebp = n => /\.webp$/i.test(existing.get(n) ?? "");
+        const current = this.actor.prototypeToken?.texture?.src;
+        const currentNumber = current ? tokenNumber(fileName(current), base) : null;
+        if (currentNumber && isWebp(currentNumber) && sameFolder(parseLocation(current), target)) return currentNumber;
+        const numbers = [...existing.keys()].filter(isWebp);
+        return numbers.length ? Math.max(...numbers) : null;
+    }
+
+    /**
+     * Ask whether to overwrite an existing token file or save a new one.
+     * @param {string} existingName  The file that would be overwritten.
+     * @param {string} newName       The file a new save would create.
+     * @returns {Promise<"overwrite"|"new"|null>}  Null when the dialog was closed.
+     */
+    async _askOverwriteToken(existingName, newName) {
+        const esc = foundry.utils.escapeHTML;
+        return foundry.applications.api.DialogV2.wait({
+            window: { title: loc("TokenExistsTitle"), icon: "fa-solid fa-floppy-disk" },
+            content: `<p>${loc("TokenExistsContent", {
+                existing: `<strong>${esc(existingName)}</strong>`,
+                next: `<strong>${esc(newName)}</strong>`
+            })}</p>`,
+            buttons: [
+                { action: "overwrite", label: loc("TokenOverwrite"), icon: "fa-solid fa-file-pen" },
+                { action: "new", label: loc("TokenSaveNew"), icon: "fa-solid fa-file-circle-plus", default: true }
+            ],
+            rejectClose: false,
+            modal: true
+        });
     }
 
     async _onSaveDefault() {
