@@ -1,63 +1,15 @@
-import { MODULE_ID, BUILTIN_FRAMES, DEFAULT_FRAME } from "./const.mjs";
-import { loadImage, originalSize, setSourceScale, sourceScale, withCacheBuster } from "./image-loader.mjs";
+import { colorAt, paintStroke, removeColor } from "./brush.mjs";
+import { LOG, MODULE_ID, loc } from "./const.mjs";
+import { addFrame, listFrames, removeFrame } from "./frames.mjs";
+import { loadImage, setSourceScale } from "./image-loader.mjs";
+import { History, Picture, isPristine } from "./picture.mjs";
+import { Renderer } from "./renderer.mjs";
 import { renderRing, ringToCanvasRatio } from "./ring-preview.mjs";
-import {
-    ensureFolder, fileName, parseLocation, sameFolder, storageFolder, tokenBaseName, tokenFiles, tokenNumber, uploadTo,
-    withVersion
-} from "./storage.mjs";
+import { applyToken, tokenSource, writeToken } from "./save.mjs";
+import { DraftStore, defaultFrame, loadSession, rememberTokenShape, serializeSession } from "./session.mjs";
+import { canvasToFile, uploadToStorage } from "./storage.mjs";
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
-const LOG = "Nik's Token Studio |";
-
-/** @returns {typeof foundry.applications.apps.FilePicker} The configured FilePicker class. */
-const filePickerClass = () => foundry.applications.apps.FilePicker.implementation;
-
-/** The image buffers an undo step can restore. */
-const BUFFER_KEYS = ["tokenBuffer", "avatarBuffer", "backgroundBuffer", "frameBuffer", "popOutBuffer", "paintBuffer"];
-
-/** The source images the eraser restores from. */
-const ORIGINAL_KEYS = ["originalImage", "originalFrameImage", "originalBackgroundImage"];
-
-/** The parts of `uiState` that describe the picture (not tool settings or which tab is open). */
-const UNDO_STATE_KEYS = ["token", "avatar", "dynamicRingScale", "useFoundryRing", "avatarAspectRatio", "hasPopOutContent", "sourcePath"];
-
-/** Draft files kept per actor: draft key → buffer property. */
-const DRAFT_BUFFERS = {
-    token: "tokenBuffer", frame: "frameBuffer", background: "backgroundBuffer", popout: "popOutBuffer", paint: "paintBuffer"
-};
-
-/** Undo keeps at most this many steps, and drops the oldest when the copied images pass the memory budget. */
-const UNDO_MAX_STEPS = 100;
-const UNDO_BYTE_BUDGET = 512 * 1024 * 1024;
-
-/** Smallest layer scale (wheel zoom and sliders). Low enough for large art fitted into the frame. */
-const MIN_LAYER_SCALE = 0.01;
-
-/** Opacity of the hidden art shown while the Break Out brush is on. */
-const BREAK_OUT_GUIDE_ALPHA = 0.35;
-
-/** Click actions and change handlers that change the picture and get an undo step. */
-const UNDOABLE_HANDLERS = new Set([
-    "_onAutoFit", "_onRemoveFrame", "_onSelectFrame", "_onDeleteBackground", "_onRemoveBackgroundColor",
-    "_onApplyChroma", "_onClearPaint", "_onClearPopout", "_onChangeAvatarRatio", "_onChangeRingScale",
-    "_onToggleFoundryRing", "_onPopOutPreset"
-]);
-
-/** Slider names that change the picture (brush sizes and tolerance are tool settings). */
-const UNDOABLE_SLIDERS = new Set(["x", "y", "scale", "rotation", "shadowBlur"]);
-
-/**
- * @param {HTMLCanvasElement} source
- * @returns {HTMLCanvasElement} A copy with the same size and pixels.
- */
-function cloneCanvas(source) {
-    const copy = document.createElement("canvas");
-    copy.width = source.width;
-    copy.height = source.height;
-    copy.getContext("2d", { willReadFrequently: true }).drawImage(source, 0, 0);
-    setSourceScale(copy, sourceScale(source));
-    return copy;
-}
 
 /**
  * Loaded images are downscaled so their longer side is at most this many times the token resolution: twice the
@@ -66,190 +18,60 @@ function cloneCanvas(source) {
  */
 const MAX_IMAGE_SIDE_FACTOR = 4;
 
-/** Shorthand for this module's localization keys. */
-const loc = (key, data) => data ? game.i18n.format(`${MODULE_ID}.${key}`, data) : game.i18n.localize(`${MODULE_ID}.${key}`);
+/** The layers of the token view, top to bottom. */
+const TOKEN_LAYERS = {
+    frame: { icon: "fa-solid fa-circle-notch", label: "FrameTop", short: "LayerFrame" },
+    art: { icon: "fa-solid fa-user", label: "PortraitMiddle", short: "LayerChar" },
+    background: { icon: "fa-solid fa-image", label: "BackgroundBottom", short: "LayerBG" }
+};
 
+/** The brushes. `tokenOnly` ones paint on their own layer of the token. */
+const BRUSHES = {
+    eraser: {
+        icon: "fa-solid fa-eraser", label: "Eraser",
+        modes: { remove: ["fa-solid fa-minus", "EraseMode"], add: ["fa-solid fa-plus", "RestoreMode"] }
+    },
+    breakOut: {
+        icon: "fa-solid fa-wand-magic", label: "PopOut", clear: "ClearAll", tokenOnly: true,
+        modes: { add: ["fa-solid fa-plus", "RevealMode"], remove: ["fa-solid fa-minus", "HideMode"] }
+    },
+    paint: {
+        icon: "fa-solid fa-paintbrush", label: "Paint", clear: "ClearPaint", tokenOnly: true,
+        modes: { add: ["fa-solid fa-paintbrush", "PaintMode"], remove: ["fa-solid fa-eraser", "PaintEraseMode"] }
+    }
+};
+
+const BREAK_OUT_PRESETS = {
+    top: { icon: "fa-solid fa-arrow-up", label: "PresetTop", hint: "PresetTopHint" },
+    bottom: { icon: "fa-solid fa-arrow-down", label: "PresetBottom", hint: "PresetBottomHint" },
+    all: { icon: "fa-solid fa-expand", label: "PresetAll", hint: "PresetAllHint" }
+};
+
+const TRANSFORM_SETTINGS = ["scale", "x", "y", "rotation"];
+const FX_SETTINGS = ["shadowBlur", "shadowColor", "fill"];
+
+/** Settings that change the picture and get an undo step (the others are tool settings). */
+const PICTURE_SETTINGS = new Set([...TRANSFORM_SETTINGS, ...FX_SETTINGS]);
+
+/** Drag data type for frames, so the trash can doesn't take anything else. */
+const FRAME_DRAG_TYPE = `application/x-${MODULE_ID}-frame`;
+
+/** Changes are saved this long after they're made (milliseconds), together with the ones made in the meantime. */
+const AUTOSAVE_DELAY = 30000;
+
+const key = name => `${MODULE_ID}.${name}`;
+const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
+
+/**
+ * The editor window. It holds what's selected (view, layer, brush) and connects the controls to the picture:
+ * - `picture.mjs`   the edited picture and its undo history
+ * - `renderer.mjs`  drawing, for the preview and the saved files
+ * - `session.mjs`   the work in progress stored on the actor
+ * - `save.mjs`      writing finished tokens and putting them on the actor
+ */
 export class QuickTokenStudio extends HandlebarsApplicationMixin(ApplicationV2) {
-    
-    constructor(options = {}) {
-        super(options);
-        this.actor = options.actor;
-        
-        // Settings
-        this.resolution = game.settings.get(MODULE_ID, "outputResolution") || 512;
-        
-        // State
-        const defaults = QuickTokenStudio._savedSession(this.actor);
-        // Frame or ring and padding: this actor's own, else the ones this user used last on any actor
-        const lastUsed = game.settings.get(MODULE_ID, "lastTokenShape") ?? {};
-        const savedFrame = defaults.token?.frame ?? lastUsed.frame;
-        
-        this.uiState = {
-            activeView: "token", // 'token' or 'avatar'
-            activeLayer: "character", // 'character' or 'background'
-            activeTab: "transform",
-            drafts: defaults.drafts || {}, // Persistence
-            sourcePath: defaults.sourcePath || null, // Track original source
-            portrait: this.actor?.img ?? null, // The portrait this session belongs to
-            token: {
-                transforms: {
-                    x: defaults.token?.transforms?.x || 0,
-                    y: defaults.token?.transforms?.y || 0,
-                    scale: defaults.token?.transforms?.scale || 1.0,
-                    rotation: defaults.token?.transforms?.rotation || 0
-                },
-                frame: {
-                    transforms: {
-                        x: savedFrame?.transforms?.x || 0,
-                        y: savedFrame?.transforms?.y || 0,
-                        scale: savedFrame?.transforms?.scale || 1.0,
-                        rotation: savedFrame?.transforms?.rotation || 0
-                    },
-                    // Null means "no frame" (removed); a missing path means the default frame
-                    path: (savedFrame && ("path" in savedFrame)) ? savedFrame.path : this._getDefaultFramePath()
-                },
-                fx: {
-                    shadowBlur: defaults.token?.fx?.shadowBlur ?? 0,
-                    shadowColor: defaults.token?.fx?.shadowColor ?? "#000000",
-                    backgroundColor: defaults.token?.fx?.backgroundColor || null 
-                },
-                // dynamicRingScale, useFoundryRing & avatarAspectRatio live at the root
-                
-                background: {
-                    active: defaults.token?.background?.active || false,
-                    path: defaults.token?.background?.path || null,
-                    transforms: { 
-                        x: defaults.token?.background?.transforms?.x || 0, 
-                        y: defaults.token?.background?.transforms?.y || 0, 
-                        scale: defaults.token?.background?.transforms?.scale || 1, 
-                        rotation: defaults.token?.background?.transforms?.rotation || 0 
-                    }
-                },
-                /* framePath: REMOVED - Moved to frame.path */
-            },
-            avatar: { 
-                layer: 'character', 
-                transforms: { 
-                    x: defaults.avatar?.transforms?.x || 0,
-                    y: defaults.avatar?.transforms?.y || 0,
-                    scale: defaults.avatar?.transforms?.scale || 1.0,
-                    rotation: defaults.avatar?.transforms?.rotation || 0
-                },
-                fx: {
-                    shadowBlur: defaults.avatar?.fx?.shadowBlur ?? 0,
-                    shadowColor: defaults.avatar?.fx?.shadowColor ?? "#000000",
-                    backgroundColor: defaults.avatar?.fx?.backgroundColor || null
-                }
-            },
-            avatarAspectRatio: defaults.avatarAspectRatio || 1.0,
-            
-            // Shared State
-            frames: [], // This will be populated by _loadUserFrames
-            isEraserActive: false,
-            eraserMode: defaults.eraserMode ?? "remove", // remove | add
-            eraserSize: defaults.eraserSize ?? 50, // Default Eraser Size
 
-            isPopOutActive: false,
-            popOutMode: defaults.popOutMode ?? "add", // add | remove
-            popOutSize: defaults.popOutSize ?? 50, // Default Pop-Out Size
-            
-            chromaTolerance: defaults.chromaTolerance ?? 50,
-            chromaColor: defaults.chromaColor ?? "#00ff00",
-            
-            // Root Level Settings
-            dynamicRingScale: defaults.dynamicRingScale || lastUsed.dynamicRingScale || 1.0,
-            useFoundryRing: defaults.useFoundryRing ?? lastUsed.useFoundryRing ?? false,
-            
-            // Paint Tool State
-            isPaintActive: false,
-            paintMode: defaults.paintMode ?? "add", // add | remove
-            paintSize: defaults.paintSize ?? 20,
-            paintColor: defaults.paintColor ?? "#ff0000",
-
-            // Content Flags
-            hasPopOutContent: defaults.hasPopOutContent || false
-        };
-        
-        this.isCanvasPainting = false; // Flag to track actual canvas painting vs generic dragging
-        
-        // Assets
-        this.frameImage = null; // CanvasImageSource
-        this.sourceImage = null; // CanvasImageSource
-        this.userFrames = []; // List of frame paths
-        
-        // Undo History
-        this._undoStack = [];
-        this._redoStack = [];
-        this._pendingChange = null;
-
-        // Performance: redraw batching, art layer cache, scratch canvases, buffer edit counters, draft tracking
-        this._pendingDraw = null;
-        this._drawFrame = null;
-        this._artCache = null;
-        this._scratchCanvases = {};
-        this._bufferVersions = {};
-        this._pristineBuffers = new WeakSet(); // Buffers that still match their source image (no draft needed)
-        this._draftSources = {};                // Draft key → the buffer the stored draft file was made from
-        
-        // Initial load
-        this._loadUserFrames();
-        this.canvasToken = null;
-        this.canvasAvatar = null;
-        this.ctxToken = null;
-        this.ctxAvatar = null;
-        
-        // Editable Buffers (Separated)
-        this.tokenBuffer = null;
-        this.avatarBuffer = null;
-        this.backgroundBuffer = null;
-        this.frameBuffer = null; // New Frame Buffer
-        this.popOutBuffer = null; // New Pop-Out Mask
-        this.paintBuffer = null; // Paint Buffer
-        this.originalImage = null; // Keep raw ref (Character)
-        this.originalFrameImage = null; // Frame Raw
-        this.originalBackgroundImage = null; // Background Raw
-        
-        // Session Flag
-        this._sessionRestored = false;
-        // The first art load keeps the position saved with the session; art without one starts fitted to the frame
-        this._keepSavedArtTransforms = !!defaults.token?.transforms;
-        
-        // Bindings
-        this._pasteHandler = this._onPaste.bind(this);
-        this._moveHandler = this._onCanvasMouseMove.bind(this);
-        this._upHandler = this._onCanvasMouseUp.bind(this);
-        this._keyHandler = this._onKeyDown.bind(this);
-        
-        // Actions
-        // This specific line should ideally be in _attachEventListeners after HTML is rendered
-        // this.element.querySelector("[data-action='toggle-layer']").addEventListener("change", this._onToggleLayer.bind(this));
-        
-    }
-    
-    /**
-     * The actor's saved session. When the portrait was changed outside the studio since then, only the art itself
-     * starts fresh from the new portrait (the old art and what was erased on it are dropped); its position and
-     * zoom, the Break Out area, paint, frame, background, effects and tool settings are kept.
-     * @param {Actor} actor
-     * @returns {object}
-     */
-    static _savedSession(actor) {
-        const saved = foundry.utils.deepClone(actor?.getFlag(MODULE_ID, "lastState") ?? {});
-        // Sessions saved before the portrait was tracked: compare with the art they used
-        const knownPortrait = saved.portrait ?? saved.sourcePath;
-        if (!actor || !knownPortrait || (knownPortrait === actor.img)) return saved;
-        delete saved.sourcePath;
-        if (saved.drafts) saved.drafts.token = null;
-        return saved;
-    }
-
-    _getDefaultFramePath() {
-        return game.settings.get(MODULE_ID, "defaultFrame") || DEFAULT_FRAME;
-    }
-    
     static DEFAULT_OPTIONS = {
-        tag: "form",
-        id: `${MODULE_ID}-{id}`,
         // The editor has its own fixed dark palette, so it stays dark under the light Core Apps theme as well
         classes: [MODULE_ID, "themed", "theme-dark"],
         window: {
@@ -258,2002 +80,960 @@ export class QuickTokenStudio extends HandlebarsApplicationMixin(ApplicationV2) 
         },
         position: {
             width: 1200,
-            height: 750 // Optimal height for 350px canvas
+            height: 750
         },
-        form: {
-            handler: QuickTokenStudio.submit,
-            closeOnSubmit: false
+        actions: {
+            undo: QuickTokenStudio.#onUndo,
+            redo: QuickTokenStudio.#onRedo,
+            savePortrait: QuickTokenStudio.#onSavePortrait,
+            saveToken: QuickTokenStudio.#onSaveToken,
+            setView: QuickTokenStudio.#onSetView,
+            setTab: QuickTokenStudio.#onSetTab,
+            setLayer: QuickTokenStudio.#onSetLayer,
+            autoFit: QuickTokenStudio.#onAutoFit,
+            pickArt: QuickTokenStudio.#onPickArt,
+            pickBackground: QuickTokenStudio.#onPickBackground,
+            removeBackground: QuickTokenStudio.#onRemoveBackground,
+            pickFrame: QuickTokenStudio.#onPickFrame,
+            selectFrame: QuickTokenStudio.#onSelectFrame,
+            removeFrame: QuickTokenStudio.#onRemoveFrame,
+            toggleTool: QuickTokenStudio.#onToggleTool,
+            setToolMode: QuickTokenStudio.#onSetToolMode,
+            breakOutPreset: QuickTokenStudio.#onBreakOutPreset,
+            clearLayer: QuickTokenStudio.#onClearLayer,
+            pickColor: QuickTokenStudio.#onPickColor,
+            removeColor: QuickTokenStudio.#onRemoveColor,
+            removeFill: QuickTokenStudio.#onRemoveFill
         }
     };
+
+    static PARTS = {
+        header: { template: `modules/${MODULE_ID}/templates/header.hbs` },
+        stage: { template: `modules/${MODULE_ID}/templates/stage.hbs` },
+        controls: { template: `modules/${MODULE_ID}/templates/controls.hbs`, scrollable: [".tab-content", ".frame-selector"] }
+    };
+
+    /**
+     * @param {Actor} actor
+     * @returns {string} The window id, one per actor.
+     */
+    static idFor(actor) {
+        return `${MODULE_ID}-${actor.uuid.replaceAll(".", "-")}`;
+    }
+
+    /**
+     * Open the actor's window, or bring the open one to the front. One that is still saving and closing finishes
+     * first, so the new window starts from what it saved.
+     * @param {Actor} actor
+     */
+    static async open(actor) {
+        const find = () => foundry.applications.instances.get(QuickTokenStudio.idFor(actor));
+        const previous = find();
+        if (previous?.#closing) await previous.#closing;
+        const open = find();
+        const studio = (open && !open.#closing) ? open : new QuickTokenStudio({ actor });
+        await studio.render({ force: true });
+    }
+
+    /** @param {{actor: Actor}} options */
+    constructor(options) {
+        super({ ...options, id: QuickTokenStudio.idFor(options.actor) });
+        this.actor = options.actor;
+        this.resolution = game.settings.get(MODULE_ID, "outputResolution") || 512;
+
+        const session = loadSession(this.actor, this.resolution);
+        this.session = session;
+        /** The portrait this session belongs to. */
+        this.portrait = this.actor.img ?? null;
+        this.picture = new Picture(session.state, this.resolution);
+        this.history = new History(this.picture, () => {
+            this._syncHeader();
+            this.#scheduleAutosave();
+        });
+        this.renderer = new Renderer(this.picture);
+        this.drafts = new DraftStore(this.actor, session.drafts);
+
+        this.view = "token";    // "token" | "portrait"
+        this.layer = "art";     // The layer selected in the token view
+        this.tab = "layers";    // "layers" | "effects"
+        /** The brush in use (a key of BRUSHES) and the settings of all brushes. */
+        this.tools = { active: null, ...session.tools };
+        /** The next click on the preview picks the color for "Remove a Color". */
+        this.picking = false;
+
+        /** True once the saved session is loaded, until the window closes. Nothing can be changed or saved outside. */
+        this.ready = false;
+    }
+
+    /** Newest load per layer; older ones that finish later are ignored. */
+    #loads = {};
+
+    /** A drag or brush stroke in progress. */
+    #pointer = null;
+
+    #saving = null;
+    #autosaving = null;
+    #autosaveTimer = null;
+    #uploadsFailed = false;
+    #closing = null;
+    #drawFrame = null;
+    #syncAfterDraw = false;
+    #wheelTimer = null;
+    #savedJSON = null;
+
+    /**
+     * Set when the session's art couldn't be loaded and the portrait is shown instead: the saved art, and what it
+     * was replaced with. See `#keepsMissingArt`.
+     */
+    #missingArt = null;
+
+    #ring = { key: null, canvas: null };
+    #resizeObserver = null;
+    #window = null;
 
     get title() {
-        return this.actor ? loc("WindowTitle", { name: this.actor.name }) : loc("Title");
+        return loc("WindowTitle", { name: this.actor.name });
+    }
+
+    /** @returns {"art"|"frame"|"background"|"portrait"} The layer that sliders, brushes and Auto-Fit change. */
+    get currentLayer() {
+        return (this.view === "portrait") ? "portrait" : this.layer;
+    }
+
+    /** @returns {string[]} The user's frame list, plus the frame in use when it isn't on it. */
+    get frames() {
+        const frames = listFrames();
+        const current = this.picture.sources.frame?.path;
+        return (!current || frames.includes(current)) ? frames : [...frames, current];
+    }
+
+    /* ------------------------------------------- */
+    /*  Opening and closing                        */
+    /* ------------------------------------------- */
+
+    /** @inheritDoc */
+    async _onFirstRender(context, options) {
+        await super._onFirstRender(context, options);
+        const el = this.element;
+        el.addEventListener("input", this.#onInput.bind(this));
+        el.addEventListener("change", this.#onChange.bind(this));
+        el.addEventListener("keydown", event => {
+            if ((event.key === "Enter") && event.target.matches(".val-input")) event.target.blur();
+        });
+        el.addEventListener("mousedown", this.#onPointerDown.bind(this));
+        el.addEventListener("mousemove", this.#updateBrushCursor.bind(this));
+        el.addEventListener("mouseleave", () => this.#hideBrushCursor());
+        el.addEventListener("wheel", this.#onWheel.bind(this), { passive: false });
+        el.addEventListener("dragstart", event => {
+            const path = event.target.closest?.(".frame-item[data-path]")?.dataset.path;
+            if (path) event.dataTransfer.setData(FRAME_DRAG_TYPE, path);
+        });
+        el.addEventListener("dragover", event => {
+            event.preventDefault();
+            const trash = event.target.closest?.(".trash-can");
+            el.querySelector(".trash-can")?.classList.toggle("drag-hover", !!trash && event.dataTransfer.types.includes(FRAME_DRAG_TYPE));
+        });
+        el.addEventListener("drop", this.#onDrop.bind(this));
+        this.#bindWindow(el.ownerDocument.defaultView);
+        this.#restore();
+    }
+
+    /** @inheritDoc */
+    async _onRender(context, options) {
+        await super._onRender(context, options);
+        this._syncHeader();
+        if (!options.parts.includes("stage")) return;
+
+        // Keep the ring on the token canvas when the window or canvas resizes. The container is watched too: when
+        // only one side of the window changes, the canvas often keeps its size and just moves.
+        this.#resizeObserver?.disconnect();
+        this.#resizeObserver = new ResizeObserver(() => this.#layoutRing());
+        const canvas = this.#canvas("token");
+        this.#resizeObserver.observe(canvas);
+        this.#resizeObserver.observe(canvas.parentElement);
+        this.#syncStage();
+        this.draw();
+        this.#updateRing();
     }
 
     /**
-     * EXTEND CLOSE to save state
+     * Listen for shortcuts and pasted images in the browser window the studio is in.
+     * @param {Window|null} win
+     */
+    #bindWindow(win) {
+        this.#window?.removeEventListener("paste", this.#onPaste);
+        this.#window?.removeEventListener("keydown", this.#onKeyDown, { capture: true });
+        this.#window = win;
+        win?.addEventListener("paste", this.#onPaste);
+        // Capture phase, so Ctrl+Z reaches the studio before Foundry's own Undo keybinding
+        win?.addEventListener("keydown", this.#onKeyDown, { capture: true });
+    }
+
+    /** @inheritDoc */
+    _onDetach(from, to) {
+        super._onDetach?.(from, to);
+        this.#bindWindow(to.defaultView);
+    }
+
+    /** @inheritDoc */
+    _onAttach(from, to) {
+        super._onAttach?.(from, to);
+        this.#bindWindow(to.defaultView);
+    }
+
+    /** @returns {boolean} Whether shortcuts and pasted images are meant for this window. */
+    get #isActive() {
+        return this.ready && ((this.#window !== window) || (ui.activeWindow === this));
+    }
+
+    /**
+     * Load the session's images and drafts, once. Everything is put in place together at the end, so nothing can
+     * replace what was restored.
+     */
+    async #restore() {
+        const { picture, session } = this;
+        const load = async (path, width) => {
+            if (!path) return null;
+            try {
+                const image = await loadImage(path, { maxSide: this.#maxImageSide });
+                if (width) setSourceScale(image, image.width / width);
+                // Images used to be stored inside the actor; they're uploaded with the next save
+                return { path: path.startsWith("data:") ? null : path, image };
+            } catch (err) {
+                console.error(`${LOG} Failed to load ${path}:`, err);
+                this.#notifyLoadError(err);
+                return { path, image: null, width }; // Kept, it may only be unavailable right now
+            }
+        };
+        const { portrait } = this;
+        const loadArt = async () => {
+            const { path, width } = session.layers.art;
+            if (!path) return { art: await load(portrait), fit: session.isNew };
+            const art = await load(path, width);
+            if (art.image || !portrait || (path === portrait)) return { art, fit: false };
+            return { art: await load(portrait), fit: true, missing: { path, width } }; // Start from the portrait
+        };
+        const [{ art, fit, missing }, frame, background] = await Promise.all([
+            loadArt(),
+            load(session.layers.frame.path, session.layers.frame.width),
+            load(session.layers.background.path, session.layers.background.width)
+        ]);
+        picture.setSource("art", art);
+        picture.setSource("frame", frame);
+        picture.setSource("background", background);
+        const artLayers = () => foundry.utils.deepClone({ art: picture.state.layers.art, portrait: picture.state.layers.portrait });
+        const savedLayers = artLayers();
+        if (fit) picture.fitArt("art");
+        if (missing) {
+            const { entries } = this.drafts;
+            this.#missingArt = {
+                source: art, shown: JSON.stringify(artLayers()),
+                layers: { art: { ...savedLayers.art, ...missing }, portrait: savedLayers.portrait },
+                drafts: { art: entries.art.path, portrait: entries.portrait.path }
+            };
+            // The erased areas belong to the missing art, not to the portrait
+            for (const layer of ["art", "portrait"]) entries[layer] = { path: null };
+        }
+        await this.drafts.restore(picture);
+        if (this.#closing) return;
+
+        this.ready = true;
+        // Closing without changes then skips the actor update. Old sessions are saved once in the new format.
+        const paths = Object.fromEntries(Object.entries(this.drafts.entries).map(([k, { path }]) => [k, path]));
+        if (!session.isLegacy) this.#savedJSON = JSON.stringify(this.#serialize(paths));
+        this.refresh();
+        this.#syncStage();
+    }
+
+    /**
+     * Save the work in progress, then close.
+     * @inheritDoc
      */
     async close(options) {
-        this._ringResizeObserver?.disconnect();
-        if (this._drawFrame) cancelAnimationFrame(this._drawFrame);
-        this._drawFrame = null;
-        // Save Draft State (Buffers)
-        await this._saveDraftState();
-        await this._saveTokenShape();
-        
-        window.removeEventListener("paste", this._pasteHandler);
-        window.removeEventListener("mousemove", this._moveHandler);
-        window.removeEventListener("mouseup", this._upHandler);
-        window.removeEventListener("keydown", this._keyHandler, { capture: true });
-        return super.close(options);
+        return this.#closing ??= (async () => {
+            clearTimeout(this.#autosaveTimer);
+            await this.#saving;
+            await this.#autosaving;
+            // Closed before the session was loaded: there is nothing to save, and saving would drop the drafts
+            if (this.ready) {
+                this.#endPointer();
+                this.history.commit();
+                this.ready = false;
+                try {
+                    const changes = await this.#sessionChanges();
+                    if (changes) await this.actor.update(changes, { render: false });
+                    await rememberTokenShape(this.picture);
+                } catch (err) {
+                    console.error(`${LOG} Failed to save the work in progress:`, err);
+                    ui.notifications.error(loc("SessionSaveFailed"));
+                }
+            }
+            return super.close(options);
+        })();
     }
-    
-    static PARTS = {
-        main: {
-            template: `modules/${MODULE_ID}/templates/token-studio.hbs`
-        }
-    };
 
-    async _loadUserFrames() {
-        // Pre-defined defaults
-        for (const path of BUILTIN_FRAMES) {
-            if (!this.userFrames.includes(path)) {
-                this.userFrames.push(path);
+    /** @inheritDoc */
+    _tearDown(options) {
+        super._tearDown(options);
+        this.#bindWindow(null);
+        this.#endPointer();
+        this.#resizeObserver?.disconnect();
+        clearTimeout(this.#wheelTimer);
+        clearTimeout(this.#autosaveTimer);
+        cancelAnimationFrame(this.#drawFrame);
+    }
+
+    /* ------------------------------------------- */
+    /*  Saving                                     */
+    /* ------------------------------------------- */
+
+    #serialize(drafts, picture = this.picture) {
+        const session = serializeSession(picture, { tools: this.tools, drafts, portrait: this.portrait });
+        if (this.#keepsMissingArt(picture)) {
+            const { layers, drafts: missingDrafts } = foundry.utils.deepClone({ layers: this.#missingArt.layers, drafts: this.#missingArt.drafts });
+            Object.assign(session.layers, layers);
+            session.drafts = { ...session.drafts, ...missingDrafts };
+        }
+        return session;
+    }
+
+    /**
+     * Art that couldn't be loaded may only be unavailable right now. The session keeps it, with its position and
+     * erased areas, until the user works on the art or portrait layer or chooses another image.
+     */
+    #keepsMissingArt({ sources, buffers, state }) {
+        const missing = this.#missingArt;
+        return !!missing && (sources.art === missing.source)
+            && [buffers.art, buffers.portrait].every(buffer => !buffer || isPristine(buffer))
+            && (JSON.stringify({ art: state.layers.art, portrait: state.layers.portrait }) === missing.shown);
+    }
+
+    /**
+     * Upload everything the session needs (dropped images, changed drafts) and return the actor changes that store
+     * it. A failed upload is reported and doesn't stop the rest from being saved.
+     * @returns {Promise<object|null>} Null when nothing changed since the last save.
+     */
+    async #sessionChanges() {
+        // Editing can go on during the uploads: images, drafts and positions have to be from the same moment. A stroke
+        // in progress is split into two undo steps here, because its buffer would change after the snapshot.
+        this.history.commit();
+        const picture = this.picture.snapshot();
+        let error = null;
+        for (const [layer, source] of Object.entries(picture.sources)) {
+            if (!source?.image || source.path) continue;
+            try {
+                const canvas = this.#toCanvas(source.image);
+                source.path = await uploadToStorage(await canvasToFile(canvas, `source_${layer}_${this.actor.id}_${Date.now()}.webp`, 0.92));
+            } catch (err) {
+                error = err;
             }
         }
-
-        // Also check settings default if different?
-        const settingsDefault = game.settings.get(MODULE_ID, "defaultFrame");
-        
-        if (settingsDefault && !this.userFrames.includes(settingsDefault)) {
-            this.userFrames.push(settingsDefault);
+        const drafts = await this.drafts.save(picture);
+        error ??= drafts.error;
+        if (error) {
+            console.error(`${LOG} Failed to upload the work in progress:`, error);
+            // Autosave keeps trying: say it once, and again when closing
+            if (!this.#uploadsFailed || !this.ready) ui.notifications.error(loc(game.user.hasRole("ASSISTANT") ? "SessionSaveFailed" : "SessionSaveFailedPlayer"));
         }
+        this.#uploadsFailed = !!error;
 
-        // A browsed frame restored from the session or from another actor
-        const current = this.uiState.token.frame.path;
-        if (current && !this.userFrames.includes(current)) this.userFrames.push(current);
+        // An old session may hold the only copy of an image: leave it alone until everything is uploaded
+        if (error && this.session.isLegacy && !this.#savedJSON) return null;
+
+        const session = this.#serialize(drafts.paths, picture);
+        const json = JSON.stringify(session);
+        if (json === this.#savedJSON) return null;
+        this.#savedJSON = json;
+        const changes = { [`flags.${MODULE_ID}.session`]: session };
+        // The format used before 14.8.0
+        if (!this.actor.isToken) {
+            for (const old of ["lastState", "drafts"]) {
+                if (this.actor.getFlag(MODULE_ID, old) !== undefined) changes[`flags.${MODULE_ID}.${old}`] = globalThis._del;
+            }
+        }
+        return changes;
     }
 
-    /* ------------------------------------------- */
-    /*  Lifecycle                                  */
-    /* ------------------------------------------- */
-
-    async _renderHTML(context, options) {
-        const result = await super._renderHTML(context, options);
-        return result;
-    }
-    
-    _onRender(context, options) {
-        super._onRender(context, options);
-        
-        // Canvas Setup
-        this.canvasToken = this.element.querySelector("#canvas-token");
-        this.canvasAvatar = this.element.querySelector("#canvas-avatar");
-        
-        if (this.canvasToken) this.ctxToken = this.canvasToken.getContext("2d");
-        if (this.canvasAvatar) this.ctxAvatar = this.canvasAvatar.getContext("2d");
-        
-        this.drawAll();
-
-        // --------------------------------------------------
-        // APP LAYOUT LISTENERS
-        // --------------------------------------------------
-
-        // View Selection (Top Bar Toggle)
-        // Handled via data-action="setView"
-
-
-        // Tab Navigation
-        const tabs = this.element.querySelectorAll(".tabs-nav .item");
-        for (const tab of tabs) {
-            tab.addEventListener("click", (e) => {
-                this._onTabClick(e);
-            });
-        }
-        
-        // Manual Event Listeners
-        this._attachEventListeners();
-
-        // Dynamic Token Ring preview: keep the overlay on the token canvas when the window or canvas resizes.
-        // The container is watched too: when the window changes width or height only, the canvas often keeps its
-        // size and just moves (it's centred), so watching the canvas alone left the ring behind.
-        this._ringResizeObserver?.disconnect();
-        if (this.canvasToken) {
-            this._ringResizeObserver = new ResizeObserver(() => this._layoutRingPreview());
-            this._ringResizeObserver.observe(this.canvasToken);
-            if (this.canvasToken.parentElement) this._ringResizeObserver.observe(this.canvasToken.parentElement);
-        }
-        this._updateRingPreview();
+    /** Save the work in progress a while after a change, so a reload or crash loses little. */
+    #scheduleAutosave() {
+        if (!this.ready) return;
+        this.#autosaveTimer ??= setTimeout(() => {
+            this.#autosaveTimer = null;
+            // Not in the middle of a stroke, a drag or another save
+            if (this.#pointer || this.history.isOpen || this.#saving || this.#autosaving) return this.#scheduleAutosave();
+            this.#autosaving = this.#autosave().finally(() => this.#autosaving = null);
+        }, AUTOSAVE_DELAY);
     }
 
-    /* ------------------------------------------- */
-    /*  Dynamic Token Ring Preview                 */
-    /* ------------------------------------------- */
+    async #autosave() {
+        if (!this.ready) return;
+        try {
+            const changes = await this.#sessionChanges();
+            // Without rendering: nothing on the sheet changes, and it would interrupt everyone who has it open
+            if (changes) await this.actor.update(changes, { render: false });
+        } catch (err) {
+            this.#savedJSON = null;
+            console.error(`${LOG} Autosave failed:`, err);
+        }
+    }
+
+    /** @returns {HTMLCanvasElement} */
+    #toCanvas(image) {
+        if (image instanceof HTMLCanvasElement) return image;
+        const canvas = document.createElement("canvas");
+        canvas.width = image.width;
+        canvas.height = image.height;
+        canvas.getContext("2d").drawImage(image, 0, 0);
+        return canvas;
+    }
 
     /**
-     * Render the ring for the current ring setting, token size and ring colors (when they changed), then place it.
+     * Run a save. Clicks while one is running are ignored.
+     * @param {() => Promise<void>} save
+     * @param {string} failed  Localization key of the error message.
      */
-    async _updateRingPreview() {
-        if (!this.uiState.useFoundryRing) return this._layoutRingPreview();
-        const proto = this.actor?.prototypeToken;
-        const options = {
-            gridSize: Math.min(proto?.width ?? 1, proto?.height ?? 1),
-            ringColor: proto?.ring?.colors?.ring ?? null,
-            backgroundColor: proto?.ring?.colors?.background ?? null
+    async #save(save, failed) {
+        if (!this.ready || this.#saving) return;
+        this.history.commit();
+        this.#saving = (async () => {
+            try {
+                await this.#autosaving;
+                await save();
+            } catch (err) {
+                this.#savedJSON = null; // Don't rely on an update that may not have happened
+                console.error(`${LOG} Save failed:`, err);
+                ui.notifications.error(loc(failed));
+            }
+        })();
+        this._syncHeader();
+        await this.#saving;
+        this.#saving = null;
+        this._syncHeader();
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onSaveToken() {
+        return this.#save(async () => {
+            // Size and ring mode have to be the ones of this image, also when they're changed during the upload
+            const state = foundry.utils.deepClone(this.picture.state);
+            const saved = await writeToken(this.actor, this.renderer.renderToken());
+            if (!saved) return; // Cancelled in the overwrite dialog
+            await applyToken(this.actor, saved.path, state, await this.#sessionChanges() ?? {});
+            let path = saved.path.split("?")[0];
+            try { path = decodeURIComponent(path); } catch { /* keep as stored */ }
+            ui.notifications.info(loc(saved.fallback ? "TokenSavedFallback" : "TokenSaved", { path }));
+        }, "TokenSaveFailed");
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onSavePortrait() {
+        return this.#save(async () => {
+            const file = await canvasToFile(this.renderer.renderPortrait(), `avatar_${this.actor.id}_${Date.now()}.webp`, 0.9);
+            const img = await uploadToStorage(file);
+            const previous = this.portrait;
+            this.portrait = img; // Changed by the studio itself: the session keeps its art
+            try {
+                await this.actor.update({ img, ...await this.#sessionChanges() });
+            } catch (err) {
+                this.portrait = previous;
+                throw err;
+            }
+        }, "AvatarSaveFailed");
+    }
+
+    /* ------------------------------------------- */
+    /*  Loading images                             */
+    /* ------------------------------------------- */
+
+    /** @returns {number} The longest side, in pixels, that loaded images keep. */
+    get #maxImageSide() {
+        return MAX_IMAGE_SIDE_FACTOR * this.resolution;
+    }
+
+    /**
+     * Load an image into a layer as one undo step. The picture only changes once the image is there, so a failed
+     * load leaves everything as it was, and of several loads for a layer the last one started wins.
+     * @param {"art"|"frame"|"background"} layer
+     * @param {string|File} from  A path or a dropped or pasted file.
+     * @returns {Promise<boolean>} Whether the image is in place.
+     */
+    async #loadLayer(layer, from) {
+        if (!this.ready) return false;
+        const load = this.#loads[layer] = {};
+        const isFile = from instanceof Blob;
+        const url = isFile ? URL.createObjectURL(from) : from;
+        let image;
+        try {
+            image = await loadImage(url, { maxSide: this.#maxImageSide });
+        } catch (err) {
+            console.error(`${LOG} Failed to load image:`, err);
+            if (this.#loads[layer] === load) this.#notifyLoadError(err);
+            return false;
+        } finally {
+            if (isFile) URL.revokeObjectURL(url);
+        }
+        if (!this.ready || (this.#loads[layer] !== load)) return false;
+        this.history.record(() => {
+            this.picture.setSource(layer, { path: isFile ? null : from, image });
+            // New art starts fitted inside the frame, so large images are zoomed in on rather than out of
+            if (layer === "art") this.picture.fitArt("art");
+        });
+        this.refresh();
+        return true;
+    }
+
+    /**
+     * Empty a layer, including an image that is still loading.
+     * @param {"frame"|"background"} layer
+     */
+    #clearLayer(layer) {
+        this.#loads[layer] = null;
+        this.history.record(() => this.picture.setSource(layer, null));
+        this.refresh();
+    }
+
+    /**
+     * Put a dropped or pasted file into the background when that layer is selected, otherwise use it as the art.
+     * @param {File} file
+     */
+    #loadFile(file) {
+        if (!file.type.startsWith("image/")) return void ui.notifications.warn(loc("NotImageFile"));
+        this.#loadLayer((this.currentLayer === "background") ? "background" : "art", file);
+    }
+
+    /** Tell the user why an image didn't load. Images on another host (S3, a CDN) need CORS. */
+    #notifyLoadError(err) {
+        if (err?.corsBlocked) ui.notifications.error(loc("ImageCorsBlocked", { host: err.host }));
+        else ui.notifications.error(loc("FailedLoadImage"));
+    }
+
+    /** @param {"art"|"frame"|"background"} layer */
+    #pick(layer) {
+        if (!this.ready) return;
+        new foundry.applications.apps.FilePicker.implementation({
+            type: "image",
+            callback: async path => {
+                // Only frames picked here go onto the list. One that is just in use may have been taken off on purpose.
+                if (await this.#loadLayer(layer, path) && (layer === "frame")) await addFrame(path);
+            }
+        }).browse();
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onPickArt() {
+        this.#pick("art");
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onPickBackground() {
+        this.#pick("background");
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onPickFrame() {
+        this.#pick("frame");
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onSelectFrame(event, target) {
+        this.#loadLayer("frame", target.dataset.path);
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onRemoveFrame() {
+        if (this.ready) this.#clearLayer("frame");
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onRemoveBackground() {
+        if (this.ready) this.#clearLayer("background");
+    }
+
+    #onPaste = event => {
+        if (!this.#isActive) return;
+        if (event.target.closest?.("input:not([type=range], [type=color], [type=radio], [type=checkbox]), textarea, [contenteditable]")) return;
+        const file = Array.from(event.clipboardData?.files ?? []).find(f => f.type.startsWith("image/"));
+        if (!file) return;
+        event.preventDefault();
+        this.#loadFile(file);
+    };
+
+    /** @param {DragEvent} event */
+    #onDrop(event) {
+        event.preventDefault();
+        this.element.querySelector(".trash-can")?.classList.remove("drag-hover");
+        const frame = event.dataTransfer.getData(FRAME_DRAG_TYPE);
+        if (frame) {
+            if (event.target.closest(".trash-can")) this.#discardFrame(frame);
+            return;
+        }
+        const [file] = event.dataTransfer.files;
+        if (file) this.#loadFile(file);
+    }
+
+    /**
+     * Take a frame off the list, after asking. If it was in use, the default frame replaces it.
+     * @param {string} path
+     */
+    async #discardFrame(path) {
+        const confirmed = await foundry.applications.api.DialogV2.confirm({
+            window: { title: loc("RemoveFrameTitle") },
+            content: `<p>${loc("RemoveFrameConfirm")}</p><small>${foundry.utils.escapeHTML(path)}</small>`,
+            rejectClose: false,
+            modal: true
+        });
+        if (!confirmed || !this.ready) return;
+        if (this.picture.sources.frame?.path === path) {
+            const fallback = defaultFrame();
+            if (fallback === path) this.#clearLayer("frame");
+            else await this.#loadLayer("frame", fallback);
+        }
+        await removeFrame(path);
+        this.refresh();
+        ui.notifications.info(loc("FrameRemoved"));
+    }
+
+    /* ------------------------------------------- */
+    /*  Showing the picture                        */
+    /* ------------------------------------------- */
+
+    /** @returns {HTMLCanvasElement|null} */
+    #canvas(view) {
+        return this.element?.querySelector(`.nts-canvas[data-view="${view}"]`) ?? null;
+    }
+
+    /** Redraw and bring all controls up to date. */
+    refresh() {
+        if (!this.rendered) return;
+        this.draw();
+        this.#syncStage();
+        this.render({ parts: ["controls"] });
+    }
+
+    /** Draw the visible view. */
+    draw() {
+        const canvas = this.#canvas(this.view);
+        if (!canvas) return;
+        const { tokenSize, portraitSize } = this.picture;
+        const { width, height } = (this.view === "token") ? { width: tokenSize, height: tokenSize } : portraitSize;
+        if ((canvas.width !== width) || (canvas.height !== height)) Object.assign(canvas, { width, height });
+        const ctx = canvas.getContext("2d");
+        if (this.view === "portrait") return this.renderer.drawPortrait(ctx);
+        this.renderer.drawToken(ctx, {
+            hideFill: this.tools.active === "eraser",
+            breakOut: this.tools.active === "breakOut",
+            ringCircle: !this.#ring.canvas
+        });
+    }
+
+    /**
+     * Redraw on the next animation frame. Mouse moves, wheel events and slider input can fire far more often than
+     * the screen refreshes.
+     * @param {object} [options]
+     * @param {boolean} [options.sync=false]  Also update the sliders and number fields.
+     */
+    #requestDraw({ sync = false } = {}) {
+        this.#syncAfterDraw ||= sync;
+        this.#drawFrame ??= requestAnimationFrame(() => {
+            this.#drawFrame = null;
+            this.draw();
+            if (this.#syncAfterDraw) this.#syncSettings();
+            this.#syncAfterDraw = false;
+        });
+    }
+
+    /** Buttons in the header that depend on the history or a running save. */
+    _syncHeader() {
+        const set = (action, enabled) => {
+            const button = this.element?.querySelector(`.nts-app-header [data-action="${action}"]`);
+            if (button) button.disabled = !enabled;
         };
-        const key = JSON.stringify([CONFIG.Token.ring.spritesheet, options.gridSize,
-            String(options.ringColor ?? ""), String(options.backgroundColor ?? "")]);
-        if (this._ringPreviewKey !== key) {
-            this._ringPreviewKey = key;
-            this._ringPreviewPending = renderRing(options).catch(err => {
-                console.warn(`${LOG} Could not render the Dynamic Token Ring preview, showing a guide circle instead.`, err);
-                return null;
-            });
-            const preview = await this._ringPreviewPending;
-            if (this._ringPreviewKey !== key) return; // A newer request took over
-            this._ringPreview = preview;
-            this._ringPreviewPending = null;
-            this.drawTokenSandwich(); // The guide circle is only drawn without a preview
+        set("undo", this.history.canUndo);
+        set("redo", this.history.canRedo);
+        for (const action of ["saveToken", "savePortrait"]) set(action, this.ready && !this.#saving);
+    }
+
+    /** The stage isn't rendered again, so its few changing parts are updated here. */
+    #syncStage() {
+        const stage = this.element?.querySelector(".preview-stage");
+        if (!stage) return;
+        const { state, buffers } = this.picture;
+        stage.querySelector(".empty-state").hidden = !this.ready || !!buffers.art;
+        stage.classList.toggle("nts-picking", this.picking);
+        for (const el of stage.querySelectorAll("[data-for-view]")) el.classList.toggle("hidden", el.dataset.forView !== this.view);
+        for (const el of stage.querySelectorAll("button[data-view]")) el.classList.toggle("active", el.dataset.view === this.view);
+        for (const el of stage.querySelectorAll("[data-option]")) {
+            if (el.type === "checkbox") el.checked = state[el.dataset.option];
+            else el.value = String(state[el.dataset.option]);
         }
-        else if (this._ringPreviewPending) await this._ringPreviewPending; // Same ring still loading
-        this._layoutRingPreview();
+        this._syncHeader();
+        this.#updateRing();
+    }
+
+    /** @inheritDoc */
+    async _prepareContext() {
+        const { tools, currentLayer } = this;
+        const { state, resolution, sources, minScale, maxScale } = this.picture;
+        const values = this.#settingValues();
+        const slider = (name, min, max, { step = 1, label = "" } = {}) =>
+            ({ name, min, max, step, label: label && key(label), value: values[name] });
+        // Positions and brushes are in token pixels, so larger tokens need longer sliders
+        const reach = Math.max(500, resolution);
+        const brush = Math.max(100, Math.round((resolution / 512) * 100));
+        const transforms = [
+            slider("scale", minScale, maxScale, { step: 0.01, label: "Scale" }),
+            slider("x", -reach, reach, { label: "XPosition" }),
+            slider("y", -reach, reach, { label: "YPosition" })
+        ];
+        if (currentLayer !== "portrait") transforms.push(slider("rotation", -180, 180, { label: "Rotation" }));
+        return {
+            tab: this.tab,
+            isToken: this.view === "token",
+            isPicking: this.picking,
+            transforms,
+            tools,
+            layers: Object.entries(TOKEN_LAYERS).map(([id, { icon, label, short }]) => ({
+                id, icon, label: key(label), short: key(short),
+                active: this.layer === id,
+                disabled: (id === "frame") && state.useFoundryRing
+            })),
+            frames: this.frames.map(path => ({ path, name: path.split("/").pop(), active: path === sources.frame?.path })),
+            brushes: Object.entries(BRUSHES).map(([id, { icon, label, clear, modes }]) => ({
+                id, icon, label: key(label), clear: clear && key(clear),
+                active: tools.active === id,
+                modes: Object.entries(modes).map(([mode, [modeIcon, modeLabel]]) => ({
+                    id: mode, icon: modeIcon, label: key(modeLabel), active: tools[`${id}Mode`] === mode
+                })),
+                size: slider(`${id}Size`, 5, brush)
+            })),
+            presets: Object.entries(BREAK_OUT_PRESETS).map(([id, { icon, label, hint }]) => ({ id, icon, label: key(label), hint: key(hint) })),
+            tolerance: slider("chromaTolerance", 0, 200),
+            fx: { shadowColor: values.shadowColor, fill: values.fill },
+            shadowBlur: slider("shadowBlur", 0, Math.max(50, Math.round((resolution / 512) * 50)))
+        };
+    }
+
+    /* ------------------------------------------- */
+    /*  Dynamic Token Ring preview                 */
+    /* ------------------------------------------- */
+
+    /** Render the ring for the token's size and ring colors (when they changed), then place it. */
+    async #updateRing() {
+        if (!this.picture.state.useFoundryRing) return this.#layoutRing();
+        const token = tokenSource(this.actor);
+        const options = {
+            gridSize: Math.min(token?.width ?? 1, token?.height ?? 1),
+            ringColor: token?.ring?.colors?.ring ?? null,
+            backgroundColor: token?.ring?.colors?.background ?? null
+        };
+        const ringKey = JSON.stringify([CONFIG.Token.ring.spritesheet, options.gridSize,
+            String(options.ringColor ?? ""), String(options.backgroundColor ?? "")]);
+        if (this.#ring.key !== ringKey) {
+            const ring = this.#ring = { key: ringKey, canvas: null };
+            try {
+                ring.canvas = (await renderRing(options)).canvas;
+            } catch (err) {
+                console.warn(`${LOG} Could not render the Dynamic Token Ring preview, showing a guide circle instead.`, err);
+            }
+            if (this.#ring !== ring) return; // A newer request took over
+            this.draw(); // The guide circle is only drawn without a preview
+        }
+        this.#layoutRing();
     }
 
     /**
-     * Size and center the ring overlay on the token canvas. The canvas is made smaller in ring mode so the whole
-     * ring fits in the preview.
+     * Size and center the ring behind the token canvas. The canvas is made smaller in ring mode so the whole ring
+     * fits in the preview.
      */
-    _layoutRingPreview() {
-        const canvas = this.canvasToken;
+    #layoutRing() {
+        const canvas = this.#canvas("token");
         const container = canvas?.parentElement;
         const overlay = container?.querySelector(".nts-ring-preview");
         if (!overlay) return;
-        const preview = this.uiState.useFoundryRing ? this._ringPreview : null;
-        if (!preview) {
+        const ring = this.picture.state.useFoundryRing ? this.#ring.canvas : null;
+        container.classList.toggle("ring-mode", !!ring);
+        if (!ring) {
             overlay.hidden = true;
-            container.classList.remove("ring-mode");
             canvas.style.maxWidth = canvas.style.maxHeight = "";
             return;
         }
 
-        const ratio = ringToCanvasRatio(this.uiState.dynamicRingScale || 1);
-        const fit = Math.max(1, ratio);
-        canvas.style.maxWidth = canvas.style.maxHeight = `${100 / fit}%`;
-        container.classList.add("ring-mode");
-
-        if (overlay._ringSource !== preview.canvas) {
-            overlay.width = preview.canvas.width;
-            overlay.height = preview.canvas.height;
-            overlay.getContext("2d").drawImage(preview.canvas, 0, 0);
-            overlay._ringSource = preview.canvas;
+        const ratio = ringToCanvasRatio(this.picture.state.padding);
+        canvas.style.maxWidth = canvas.style.maxHeight = `${100 / Math.max(1, ratio)}%`;
+        if (overlay._ringSource !== ring) {
+            overlay.width = ring.width;
+            overlay.height = ring.height;
+            overlay.getContext("2d").drawImage(ring, 0, 0);
+            overlay._ringSource = ring;
         }
         if (!canvas.offsetWidth) return; // Hidden (portrait view); the resize observer calls again when shown
-        const size = canvas.offsetWidth * ratio;
-        overlay.style.width = overlay.style.height = `${size}px`;
+        overlay.style.width = overlay.style.height = `${canvas.offsetWidth * ratio}px`;
         overlay.style.left = `${canvas.offsetLeft + (canvas.offsetWidth / 2)}px`;
         overlay.style.top = `${canvas.offsetTop + (canvas.offsetHeight / 2)}px`;
         overlay.hidden = false;
     }
 
-    _attachEventListeners() {
-        const html = this.element;
-        
-        // Click Actions
-        html.querySelectorAll("[data-action]").forEach(el => {
-            el.addEventListener("click", (ev) => {
-                const action = el.dataset.action;
-                // Convert kebab-case to camelCase (e.g. toggle-popout -> togglePopOut)
-                const camelAction = action.replace(/-([a-z])/g, (g) => g[1].toUpperCase());
-                const handler = this[`_on${camelAction.charAt(0).toUpperCase() + camelAction.slice(1)}`];
-                
-                // Inputs and selects with a data-action are handled by their change listeners below
-                if (handler && (el.tagName !== "INPUT") && (el.tagName !== "SELECT")) {
-                    ev.preventDefault();
-                    ev.stopPropagation();
-                    this._runHandler(handler, ev, el);
-                }
-            });
-        });
-
-
-        
-        // Drag & Drop for Frames
-        const trash = html.querySelector(".trash-can");
-        if (trash) {
-            trash.addEventListener("dragover", (e) => {
-                e.preventDefault();
-                trash.classList.add("drag-hover");
-            });
-            trash.addEventListener("dragleave", (e) => {
-                trash.classList.remove("drag-hover");
-            });
-            trash.addEventListener("drop", (e) => this._onDropTrash(e));
-        }
-        
-        html.querySelectorAll(".frame-item.draggable").forEach(el => {
-            el.addEventListener("dragstart", (e) => this._onDragStartFrame(e));
-        });
-
-        // Drop Zone (Entire Stage)
-        const dropZone = this.element.querySelector("#quick-token-drop-zone");
-        if (dropZone) {
-            dropZone.addEventListener("dragover", (ev) => {
-                ev.preventDefault();
-                // dropZone.classList.add("active"); 
-            });
-            // The global drop listener on `this.element` handles this now.
-            // dropZone.addEventListener("drop", this._onDropFile.bind(this));
-        }
-
-
-        // Window listeners (same function references, so re-renders don't add them twice)
-        window.addEventListener("paste", this._pasteHandler);
-        window.addEventListener("mousemove", this._moveHandler);
-        window.addEventListener("mouseup", this._upHandler);
-        // Capture phase, so Ctrl+Z reaches the studio before Foundry's own Undo keybinding
-        window.addEventListener("keydown", this._keyHandler, { capture: true });
-        
-        // The application element survives re-renders: bind its drop listeners only once
-        if (!this._elementListenersBound) {
-            this.element.addEventListener("dragover", e => e.preventDefault());
-            this.element.addEventListener("drop", this._onDropFile.bind(this));
-            this._elementListenersBound = true;
-        }
-        
-        // Canvas Painting State Listeners (stopped in _onCanvasMouseUp)
-        const canvasToken = html.querySelector("#canvas-token");
-        const canvasAvatar = html.querySelector("#canvas-avatar");
-        const startPainting = () => { this.isCanvasPainting = true; };
-        if(canvasToken) canvasToken.addEventListener("mousedown", startPainting);
-        if(canvasAvatar) canvasAvatar.addEventListener("mousedown", startPainting);
-
-        // Brush footprint ring
-        for (const [canvas, view] of [[canvasToken, "token"], [canvasAvatar, "avatar"]]) {
-            if (!canvas) continue;
-            canvas.addEventListener("mousemove", ev => this._updateBrushCursor(ev, canvas, view));
-            canvas.addEventListener("mouseleave", () => this._hideBrushCursor());
-        }
-        
-        // Color Inputs (Shadow/Background) - FIX: Explicit Listeners
-        html.querySelectorAll("input[type='color']").forEach(input => {
-            const undoable = ["shadowColor", "backgroundColor"].includes(input.name);
-            if (undoable) input.addEventListener("change", () => this._commitChange());
-            input.addEventListener("input", (e) => {
-                const name = e.target.name;
-                const value = e.target.value;
-                if (undoable) this._beginChange();
-                
-                if (name === "shadowColor") {
-                    this.uiState.token.fx.shadowColor = value;
-                    this._requestDraw();
-                } else if (name === "backgroundColor") {
-                    this.uiState.token.fx.backgroundColor = value;
-                    this._requestDraw();
-                } else if (name === "chromaColor") {
-                    this.uiState.chromaColor = value;
-                    this.uiState.token.chromaColor = value; // ?
-                    // this.drawAll(); // Chroma is applied on click
-                } else if (name === "paintColor") {
-                    this.uiState.paintColor = value;
-                }
-            });
-        });
-
-
-        // TRANSFORM INPUTS (Sliders & Manual Entry)
-        html.querySelectorAll("input[type='range']").forEach(input => {
-            const undoable = UNDOABLE_SLIDERS.has(input.name);
-            input.addEventListener("input", (event) => {
-                if (undoable) this._beginChange();
-                this._onTransformChange(event);
-            });
-            if (undoable) input.addEventListener("change", () => this._commitChange()); // One step per slider drag
-        });
-        
-        html.querySelectorAll(".val-input").forEach(input => {
-            // Commit on Change (Blur/Enter)
-            input.addEventListener("change", (event) => {
-                const target = event.currentTarget;
-                const name = target.dataset.target;
-                let val = parseFloat(target.value);
-                if(isNaN(val)) return;
-
-                // Sync to slider (which triggers the logic)
-                const slider = this.element.querySelector(`input[type='range'][name='${name}']`);
-                if (slider) {
-                    slider.value = val;
-                    const undoable = UNDOABLE_SLIDERS.has(name);
-                    if (undoable) this._beginChange();
-                    // Trigger logic, passing the INPUT as the target so we don't overwrite it
-                    this._onTransformChange({ currentTarget: slider, originalTarget: target });
-                    if (undoable) this._commitChange();
-                } else {
-                    // Direct update for non-slider inputs
-                    if (name === 'chromaTolerance') {
-                         this.element.querySelector("#chroma-tolerance").value = val;
-                         this.uiState.chromaTolerance = val;
-                         this.drawAll(); // Force redraw
-                    }
-                }
-            });
-            
-            // Blur on Enter
-            input.addEventListener("keydown", (event) => {
-                if (event.key === "Enter") event.currentTarget.blur();
-            });
-        });
-
-        // Layer Selection
-        html.querySelectorAll("input[name='layer']").forEach(input => {
-            input.addEventListener("change", this._onLayerChange.bind(this));
-        });
-
-        // Selects and checkboxes
-        const inputAvatarRatio = html.querySelector("[data-action='changeAvatarRatio']");
-        if (inputAvatarRatio) inputAvatarRatio.addEventListener("change", ev => this._runHandler(this._onChangeAvatarRatio, ev));
-        
-        const inputRingScale = html.querySelector("[data-action='changeRingScale']");
-        if (inputRingScale) inputRingScale.addEventListener("change", ev => this._runHandler(this._onChangeRingScale, ev));
-
-        const checkFoundryRing = html.querySelector("[data-action='toggleFoundryRing']");
-        if (checkFoundryRing) checkFoundryRing.addEventListener("change", ev => this._runHandler(this._onToggleFoundryRing, ev));
-
-
-
-
-        // Layer Toggle Listener
-        const layerToggles = this.element.querySelectorAll("[data-action='toggle-layer']");
-        layerToggles.forEach(toggle => {
-            toggle.addEventListener("change", this._onLayerChange.bind(this));
-        });
-        
-        // Interactive Canvas Listeners (Bind to BOTH)
-        this._bindCanvasEvents(this.canvasToken, "token");
-        this._bindCanvasEvents(this.canvasAvatar, "avatar");
-        
-        // Load Initial Images if not loaded
-        const loadPromises = [];
-
-        if (!this.originalImage) {
-            if (this.uiState.sourcePath) {
-                 loadPromises.push(this._loadSourceImage(this.uiState.sourcePath));
-            } else if (this.actor?.img) {
-                 this.uiState.sourcePath = this.actor.img;
-                 loadPromises.push(this._loadSourceImage(this.actor.img));
-            }
-        }
-        
-        // Frame Load
-        if (!this.frameBuffer) {
-             loadPromises.push(this._loadFrameImage(this.uiState.token.frame.path));
-        }
-        
-        // Background Load
-        if (this.uiState.token.background?.path && !this.backgroundBuffer) {
-             loadPromises.push(this._loadBackground(this.uiState.token.background.path));
-        }
-
-        // Wait for ALL assets to be ready before restoring session
-        Promise.all(loadPromises).then(() => {
-             this.drawAll(); 
-             // Restore Drafts only after buffers exist
-             this._restoreSession();
-             // Initial View
-             this._updateViewVisibility(this.uiState.activeView);
-        });
-
-        this._isDragging = false;
-        this._dragStart = { x: 0, y: 0 };
-    }
-    
-    async _restoreSession() {
-        if (this._sessionRestored) return;
-        
-        if (this.uiState.drafts) {
-            await this._loadDraftState();
-            this.drawAll();
-        }
-        
-        this._sessionRestored = true;
-        this._clearHistory(); // Undo starts from the picture as it was when the studio opened
-        // Closing without changes then skips the actor update (compared in _saveDraftState)
-        this._savedStateJSON = JSON.stringify({ ...foundry.utils.deepClone(this.uiState), drafts: this._currentDraftPaths() });
-    }
-    
-    _onTabClick(e) {
-        const target = e.currentTarget;
-        const group = target.dataset.tab;
-        
-        this.uiState.activeTab = group;
-        // Optimization: Do NOT full re-render on tab switch, just toggle classes
-        // this.render(); 
-
-        // Update Nav
-        this.element.querySelectorAll(".tabs-nav .item").forEach(t => t.classList.remove("active"));
-        target.classList.add("active");
-        
-        // Update Content
-        this.element.querySelectorAll(".tab-content .tab").forEach(t => t.classList.remove("active"));
-        this.element.querySelector(`.tab-content .tab[data-tab='${group}']`)?.classList.add("active");
-        
-        // Update context controls if needed (e.g. if we switch to Style for Avatar)
-        this._updateContextControls(this.uiState.activeView);
-    }
-
-    _bindCanvasEvents(canvas, viewName) {
-         if (!canvas) return;
-         // Zoom listeners on the container, so the wheel and pinching work anywhere in the preview
-         const zoomArea = canvas.parentElement ?? canvas;
-         zoomArea.addEventListener("wheel", (e) => this._onCanvasWheel(e, viewName), { passive: false });
-         canvas.addEventListener("mousedown", (e) => this._onCanvasMouseDown(e, viewName));
-    }
-
-    _setActiveView(view) {
-        if (this.uiState.activeView === view) return;
-        this.uiState.activeView = view;
-        
-        // Update Canvas Highlighting
-        this._updateViewVisibility(view);
-        this.drawAll(); // The hidden view isn't kept up to date
-        
-        // Update Sliders to match new view's transforms
-        this._updateTransformUI();
-        
-        // Update Context-Specific UI (Disable Frame controls if Avatar)
-        this._updateContextControls(view);
-    }
-    
-    _updateContextControls(view) {
-        const isToken = view === 'token';
-        
-        // Frame Selector
-        const frameGroup = this.element.querySelector(".control-group:has(.frame-selector)") || 
-                          this.element.querySelector(".frame-selector")?.closest(".control-group");
-                          
-        if (frameGroup) {
-            frameGroup.classList.toggle("disabled", !isToken);
-        }
-        
-        // Scene BG (already handled in _updateViewVisibility somewhat, but good to be explicit)
-    }
-    
-    _updateViewVisibility(view) {
-        const tokenContainer = this.element.querySelector("#container-token");
-        const avatarContainer = this.element.querySelector("#container-avatar");
-        const tokenBtn = this.element.querySelector("button[data-view='token']");
-        const avatarBtn = this.element.querySelector("button[data-view='avatar']");
-        
-        if (tokenContainer) tokenContainer.classList.toggle("hidden", view !== "token");
-        if (avatarContainer) avatarContainer.classList.toggle("hidden", view !== "avatar");
-        
-        if (tokenBtn) tokenBtn.classList.toggle("active", view === "token");
-        if (avatarBtn) avatarBtn.classList.toggle("active", view === "avatar");
-
-    }
-
-    // async close(options) moved up
     /* ------------------------------------------- */
-    /*  Data Preparation                           */
+    /*  Settings: sliders, number fields, colors   */
     /* ------------------------------------------- */
 
-    /* ------------------------------------------- */
-    /*  Data Preparation                           */
-    /* ------------------------------------------- */
-
-    async _onDragStartFrame(e) {
-        const path = e.currentTarget.dataset.path;
-        e.dataTransfer.setData("text/plain", path);
-    }
-    
-    async _onDropTrash(e) {
-        e.preventDefault();
-        e.currentTarget.classList.remove("drag-hover");
-        const path = e.dataTransfer.getData("text/plain");
-        
-        if (!path || path === "default") return;
-        
-        const { DialogV2 } = foundry.applications.api;
-        
-        const confirm = await DialogV2.confirm({
-            window: { title: loc("RemoveFrameTitle") },
-            content: `<p>${loc("RemoveFrameConfirm")}</p><small>${path}</small>`,
-            rejectClose: false,
-            modal: true
-        });
-        
-        if (confirm) {
-            // Remove from list
-            this.userFrames = this.userFrames.filter(p => p !== path);
-            
-            // If active, reset
-            if (this.uiState.token.frame.path === path) {
-                this.uiState.token.frame.path = this._getDefaultFramePath();
-                await this._loadFrameImage(this.uiState.token.frame.path);
-            }
-            
-            this.render();
-            this.render();
-            ui.notifications.info(loc("FrameRemoved"));
-        }
-    }
-
-    async _prepareContext(options) {
-
-        const view = this.uiState.activeView;
-        const activeState = this.uiState[view];
-        
-        // Determine which transforms to show based on Layer
-        let currentTransforms = activeState.transforms;
-        if (view === 'token') {
-             if (this.uiState.activeLayer === 'background') {
-                 currentTransforms = this.uiState.token.background.transforms;
-             } else if (this.uiState.activeLayer === 'frame') {
-                 currentTransforms = this.uiState.token.frame.transforms;
-             }
-        }
-
+    /** @returns {Record<string, number|string>} The value of every `data-setting`, rounded for display. */
+    #settingValues() {
+        const { state } = this.picture;
+        const { x, y, scale, rotation } = state.layers[this.currentLayer];
+        const fx = state.fx[this.view];
         return {
-            activeView: view,
-            isTokenActive: view === 'token',
-            isAvatarActive: view === 'avatar',
-            
-            // Layer State
-            activeLayer: this.uiState.activeLayer,
-            isCharacterLayer: this.uiState.activeLayer === 'character',
-            isBackgroundLayer: this.uiState.activeLayer === 'background',
-            isFrameLayer: this.uiState.activeLayer === 'frame',
-            
-            hasSourceImage: !!this.originalImage,
-            
-            // Sliders (Mapped to current layer), rounded for display; the state keeps exact values from zooming
-            transforms: {
-                x: Math.round(currentTransforms.x),
-                y: Math.round(currentTransforms.y),
-                scale: Math.round(currentTransforms.scale * 100) / 100,
-                rotation: Math.round(currentTransforms.rotation)
-            },
-            fx: this.uiState.token.fx, // Background color/shadow is global to token for now? Or per layer? Usually global.
-            
-            frames: (this.userFrames || []).map(f => ({
-                name: f.split("/").pop(),
-                path: f,
-                active: f === this.uiState.token.frame.path
-            })),
-            /* showSceneBackground: REMOVED */         
-            
-            // Tools
-            eraserSize: this.uiState.eraserSize,
-            popOutSize: this.uiState.popOutSize,
-            eraserMode: this.uiState.eraserMode,
-            popOutMode: this.uiState.popOutMode,
-            isEraserActive: this.uiState.isEraserActive,
-            isPopOutActive: this.uiState.isPopOutActive,
-            chromaTolerance: this.uiState.chromaTolerance,
-            chromaColor: this.uiState.chromaColor,
-
-            // Paint Tool
-            isPaintActive: this.uiState.isPaintActive,
-            paintMode: this.uiState.paintMode,
-            paintSize: this.uiState.paintSize,
-            paintColor: this.uiState.paintColor,
-
-            // Tab State (Booleans for HBS)
-            isTabTransform: (this.uiState.activeTab || "transform") === "transform",
-            isTabStyle: this.uiState.activeTab === "style",
-
-            // New State
-            // New State
-            dynamicRingScale: this.uiState.dynamicRingScale,
-            useFoundryRing: this.uiState.useFoundryRing,
-            avatarAspectRatio: this.uiState.avatarAspectRatio,
-            canUndo: this._undoStack.length > 0,
-            canRedo: this._redoStack.length > 0
+            ...this.tools,
+            x: Math.round(x), y: Math.round(y), scale: Math.round(scale * 100) / 100, rotation: Math.round(rotation),
+            shadowBlur: Math.round(fx.shadowBlur), shadowColor: fx.shadowColor, fill: fx.fill ?? "#000000"
         };
     }
-    
 
-    async _loadFrameImage(src) {
-        if (!src) {
-            this.frameImage = null;
-            this.drawAll();
+    /**
+     * Show the current values in the sliders and fields.
+     * @param {HTMLElement} [except]  The field being used right now.
+     */
+    #syncSettings(except) {
+        const values = this.#settingValues();
+        for (const el of this.element?.querySelectorAll("[data-setting]") ?? []) {
+            if (el !== except) el.value = values[el.dataset.setting];
+        }
+    }
+
+    /**
+     * @param {string} name          A `data-setting` name.
+     * @param {number|string} value
+     */
+    #applySetting(name, value) {
+        const { state, minScale, maxScale } = this.picture;
+        if (TRANSFORM_SETTINGS.includes(name)) {
+            state.layers[this.currentLayer][name] = (name === "scale") ? clamp(value, minScale, maxScale) : value;
+        }
+        else if (FX_SETTINGS.includes(name)) {
+            state.fx[this.view][name] = (name === "shadowBlur") ? Math.max(0, value) : value;
+        }
+        else if (name.endsWith("Size")) this.tools[name] = Math.max(1, value);
+        else if (name === "chromaTolerance") this.tools[name] = Math.max(0, value);
+        else this.tools[name] = value;
+    }
+
+    /** Sliders and color fields apply while they move and are one undo step until they're released. */
+    #onInput(event) {
+        const input = event.target;
+        const name = input.dataset.setting;
+        if (!name || !this.ready || (input.type === "number")) return;
+        if (PICTURE_SETTINGS.has(name)) this.history.begin();
+        this.#applySetting(name, (input.type === "range") ? Number(input.value) : input.value);
+        this.#syncSettings(input);
+        if (PICTURE_SETTINGS.has(name)) this.#requestDraw();
+    }
+
+    #onChange(event) {
+        const input = event.target;
+        if (!this.ready) return;
+        if (input.dataset.option) return this.#onChangeOption(input);
+        if (input.name === "layer") return this.#setLayer(input.value);
+        const name = input.dataset.setting;
+        if (!name) return;
+        if (input.type !== "number") return PICTURE_SETTINGS.has(name) ? this.history.commit() : undefined;
+        // Typed values apply when the field is left
+        const value = parseFloat(input.value);
+        if (Number.isFinite(value) && (value !== this.#settingValues()[name])) {
+            if (PICTURE_SETTINGS.has(name)) this.history.record(() => this.#applySetting(name, value));
+            else this.#applySetting(name, value);
+            this.#requestDraw();
+        }
+        this.#syncSettings();
+    }
+
+    /** The selects and the checkbox above the preview. */
+    #onChangeOption(input) {
+        const { picture } = this;
+        const { option } = input.dataset;
+        this.history.record(() => {
+            if (option === "padding") picture.setPadding(parseFloat(input.value));
+            else if (option === "portraitRatio") picture.state.portraitRatio = parseFloat(input.value);
+            else if (option === "useFoundryRing") {
+                picture.state.useFoundryRing = input.checked;
+                // The ring always sits in the middle at full size, so the art's circle has to as well
+                if (input.checked) Object.assign(picture.state.layers.frame, { x: 0, y: 0, scale: 1, rotation: 0 });
+            }
+        });
+        if (picture.state.useFoundryRing && (this.layer === "frame")) this.layer = "art";
+        this.refresh();
+    }
+
+    #setLayer(layer) {
+        this.layer = layer;
+        this.refresh();
+    }
+
+    #setView(view) {
+        this.view = view;
+        // Break Out and Paint only exist on the token
+        if ((view === "portrait") && BRUSHES[this.tools.active]?.tokenOnly) this.tools.active = null;
+        this.refresh();
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onSetView(event, target) {
+        if (this.view !== target.dataset.view) this.#setView(target.dataset.view);
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onSetLayer(event, target) {
+        this.#setLayer(target.dataset.layer);
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onSetTab(event, target) {
+        this.tab = target.dataset.tabId;
+        this.render({ parts: ["controls"] });
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onAutoFit() {
+        if (!this.ready) return;
+        const { picture, currentLayer } = this;
+        this.history.record(() => {
+            if (currentLayer === "frame") Object.assign(picture.state.layers.frame, { x: 0, y: 0, scale: 1 });
+            else if (currentLayer === "background") picture.fitBackground();
+            else picture.fitArt(currentLayer);
+        });
+        this.#requestDraw({ sync: true });
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onRemoveFill() {
+        if (!this.ready) return;
+        this.history.record(() => this.#applySetting("fill", null));
+        this.#requestDraw({ sync: true });
+    }
+
+    /* ------------------------------------------- */
+    /*  Undo and redo                              */
+    /* ------------------------------------------- */
+
+    /** @this {QuickTokenStudio} */
+    static #onUndo() {
+        this.#stepHistory("undo");
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onRedo() {
+        this.#stepHistory("redo");
+    }
+
+    /** @param {"undo"|"redo"} direction */
+    #stepHistory(direction) {
+        if (!this.ready) return;
+        if (!this.history[direction]()) {
+            ui.notifications.info(loc((direction === "undo") ? "NothingToUndo" : "NothingToRedo"));
             return;
         }
-        try {
-            const img = await loadImage(src, { maxSide: this._maxImageSide });
-            // this.frameImage = img; // We don't use the raw image anymore for drawing
-            this.originalFrameImage = img; // Keep for restore
-            
-            // Create Buffer
-            this.frameBuffer = this._createBufferFromImage(img);
-            
-            // Ensure state matches
-            this.uiState.token.frame.path = src;
-            this.drawAll();
-        } catch (err) {
-            console.error(`${LOG} Failed to load frame:`, err);
-            // Don't break the app, just don't show frame
-            this.frameImage = null;
-            this.frameBuffer = null;
-            this.drawAll();
-        }
-    }
-
-    async _loadSourceImage(src) {
-        if (!src) return;
-        
-        try {
-            // Load the raw image first, downscaled when it's much larger than anything Token Studio saves
-            const img = await loadImage(src, { maxSide: this._maxImageSide });
-            
-            this.originalImage = img;
-            
-            // Create SEPARATE Buffers
-            this.tokenBuffer = this._createBufferFromImage(img);
-            this.avatarBuffer = this._createBufferFromImage(img);
-
-            // New art starts fitted inside the frame, so large images are zoomed in on rather than out of
-            if (this._keepSavedArtTransforms) this._keepSavedArtTransforms = false;
-            else Object.assign(this.uiState.token.transforms, { x: 0, y: 0, scale: this._fitArtScale() });
-            
-            // Initialize Pop-Out Buffer (Matches Resolution)
-            if (!this.popOutBuffer) {
-                this.popOutBuffer = this._createPopOutBuffer();
-            }
-            if (!this.paintBuffer) {
-                this.paintBuffer = this._createPopOutBuffer(); // Same size/logic
-            }
-            
-            
-            this.drawAll();
-
-            // Note: Draft loading is now handled in _restoreSession called by _onRender
-            // to ensure it happens AFTER initial load but not on every image swap.
-            
-            this.render();
-            return true;
-        } catch (err) {
-            console.error(`${LOG} Failed to load source:`, err);
-            this._notifyLoadError(err);
-        }
-    }
-
-    _createPopOutBuffer() {
-        const canvas = document.createElement("canvas");
-        const scale = this.uiState.dynamicRingScale || 1.0;
-        const size = Math.round(this.resolution * scale);
-        canvas.width = size;
-        canvas.height = size;
-        this._pristineBuffers.add(canvas); // Empty
-        return canvas;
-    }
-
-    async _loadBackground(src) {
-        if (!src) return;
-        try {
-            const img = await loadImage(src, { maxSide: this._maxImageSide });
-
-            this.originalBackgroundImage = img; // Keep for restore
-
-            this.uiState.token.background.path = src;
-            this.uiState.token.background.active = true;
-            this.backgroundBuffer = this._createBufferFromImage(img);
-            
-            this.drawToken(); // Only affects token
-            
-            // Auto-activate background layer to show it?
-            // this.uiState.activeLayer = 'background';
-            // this.render();
-        } catch (err) {
-            console.error(`${LOG} Failed to load background:`, err);
-            this._notifyLoadError(err);
-            return false;
-        }
-        return true;
-    }
-
-    _createBufferFromImage(img) {
-        const canvas = document.createElement("canvas");
-        canvas.width = img.width;
-        canvas.height = img.height;
-        const ctx = canvas.getContext("2d", { willReadFrequently: true });
-        ctx.drawImage(img, 0, 0);
-        setSourceScale(canvas, sourceScale(img));
-        this._pristineBuffers.add(canvas); // Copies made for edits (`_editBuffer`) aren't pristine
-        return canvas;
-    }
-
-    /** @returns {number} The longest side, in pixels, that loaded images keep. */
-    get _maxImageSide() {
-        return MAX_IMAGE_SIDE_FACTOR * this.resolution;
-    }
-
-    /**
-     * Draw a layer buffer centred on the current origin at the size of its original image.
-     * @param {CanvasRenderingContext2D} ctx
-     * @param {HTMLCanvasElement} buffer
-     */
-    _drawLayerBuffer(ctx, buffer) {
-        const { width, height } = originalSize(buffer);
-        ctx.drawImage(buffer, -width / 2, -height / 2, width, height);
-    }
-
-    _onDropFile(ev) {
-        ev.preventDefault();
-        
-        const file = ev.dataTransfer.files[0];
-        if (file && file.type.startsWith("image/")) {
-            const reader = new FileReader();
-            reader.onload = (e) => this._recordImageLoad(async () => {
-                if (this.uiState.activeLayer === 'background') {
-                    // Load as background (no storage change yet, just visual)
-                    await this._loadBackground(e.target.result);
-                } else {
-                    this.uiState.sourcePath = null; // Clear old path
-                    this._isLocalSource = true; // Mark as needing upload
-                    await this._loadSourceImage(e.target.result);
-                }
-            });
-            reader.readAsDataURL(file);
-        }
-    }
-
-    _onPaste(ev) {
-        const items = (ev.clipboardData || ev.originalEvent.clipboardData).items;
-        for (const item of items) {
-            if (item.type.indexOf("image") !== -1) {
-                const blob = item.getAsFile();
-                const reader = new FileReader();
-                reader.onload = (e) => this._recordImageLoad(async () => {
-                    if (this.uiState.activeLayer === 'background') {
-                        await this._loadBackground(e.target.result);
-                    } else {
-                        this.uiState.sourcePath = null; 
-                        this._isLocalSource = true; 
-                        await this._loadSourceImage(e.target.result);
-                    }
-                });
-                reader.readAsDataURL(blob);
-                ev.preventDefault(); 
-                break;
-            }
-        }
-    }
-
-    async _onPickSourceFile() {
-        try {
-
-            const FilePickerClass = filePickerClass();
-            new FilePickerClass({
-                type: "image",
-                callback: (path) => this._recordImageLoad(async () => {
-                    this.uiState.sourcePath = path; // Save the source!
-                    await this._loadSourceImage(path);
-                })
-            }).browse();
-        } catch (err) {
-            console.error(`${LOG} FilePicker Error:`, err);
-            ui.notifications.error(loc("FilePickerFailed"));
-        }
-    }
-
-    async _onUploadBackground() {
-        try {
-
-            const FilePickerClass = filePickerClass();
-            new FilePickerClass({
-                type: "image",
-                callback: (path) => this._recordImageLoad(() => this._loadBackground(path))
-            }).browse();
-        } catch (err) {
-            console.error(`${LOG} FilePicker Error:`, err);
-            ui.notifications.error(loc("FilePickerFailed"));
-        }
-    }
-
-    /**
-     * Tell the user why an image didn't load. Images on another host (S3, a CDN) need CORS.
-     * @param {Error} err
-     */
-    _notifyLoadError(err) {
-        if (err?.corsBlocked) ui.notifications.error(loc("ImageCorsBlocked", { host: err.host }));
-        else ui.notifications.error(loc("FailedLoadImage"));
-    }
-
-    /* ------------------------------------------- */
-    /*  Canvas Rendering                           */
-    /* ------------------------------------------- */
-
-    /**
-     * Draw the visible view. The hidden one is drawn when it's shown (`_setActiveView`) or exported.
-     */
-    drawAll() {
-        if (this.uiState.activeView === "avatar") this.drawAvatar();
-        else this.drawTokenSandwich();
-    }
-
-    /**
-     * Redraw on the next animation frame. Mouse moves, wheel events and slider input can fire far more often than
-     * the screen refreshes; requests within one frame draw once.
-     * @param {object} [options]
-     * @param {boolean} [options.syncUI=false]  Also update the sliders and number fields.
-     */
-    _requestDraw({ syncUI = false } = {}) {
-        this._pendingDraw ??= { ui: false };
-        if (syncUI) this._pendingDraw.ui = true;
-        this._drawFrame ??= requestAnimationFrame(() => this._flushDraw());
-    }
-
-    /** Run a requested redraw now. */
-    _flushDraw() {
-        if (this._drawFrame) cancelAnimationFrame(this._drawFrame);
-        this._drawFrame = null;
-        const pending = this._pendingDraw;
-        this._pendingDraw = null;
-        if (!pending) return;
-        this.drawAll();
-        if (pending.ui) this._updateTransformUI();
-    }
-
-    /**
-     * A reusable full-size canvas for compositing, so redraws don't allocate new canvases.
-     * @param {string} name
-     * @param {number} size
-     * @returns {HTMLCanvasElement} Cleared, `size` × `size`.
-     */
-    _scratch(name, size) {
-        let canvas = this._scratchCanvases[name];
-        if (!canvas) canvas = this._scratchCanvases[name] = document.createElement("canvas");
-        if ((canvas.width !== size) || (canvas.height !== size)) {
-            canvas.width = size;
-            canvas.height = size;
-        }
-        else canvas.getContext("2d").clearRect(0, 0, size, size);
-        return canvas;
-    }
-
-    /** Count an in-place change to a buffer (invalidates caches built from it). */
-    _bumpBuffer(key) {
-        this._bufferVersions[key] = (this._bufferVersions[key] ?? 0) + 1;
-    }
-
-    /**
-     * The art layer with its shadow and transforms on a token-sized canvas. Rendering it (the shadow blur in
-     * particular) is the most expensive part of a redraw, so it's kept until the art, its transforms or its shadow
-     * change. Brush strokes on other layers, Break Out painting and frame or background drags reuse it.
-     * @param {number} canvasSize
-     * @returns {HTMLCanvasElement}
-     */
-    _artLayer(canvasSize) {
-        const state = this.uiState.token;
-        const { x, y, scale, rotation } = state.transforms;
-        const key = [canvasSize, this._bufferVersions.tokenBuffer ?? 0, x, y, scale, rotation,
-            state.fx.shadowBlur, state.fx.shadowColor].join("|");
-        const cache = this._artCache;
-        if (cache && (cache.key === key) && (cache.buffer === this.tokenBuffer)) return cache.canvas;
-        const canvas = this._scratch("art", canvasSize);
-        this._drawCharacter(canvas.getContext("2d"), state, canvasSize);
-        this._artCache = { key, buffer: this.tokenBuffer, canvas };
-        return canvas;
-    }
-    
-    // Listeners for Paint Tool
-    _onTogglePaint(ev) {
-        // Toggle Paint
-        this.uiState.isPaintActive = !this.uiState.isPaintActive;
-        
-        // Disable others
-        if(this.uiState.isPaintActive) {
-            this.uiState.isEraserActive = false;
-            this.uiState.isPopOutActive = false;
-        }
-        this.render();
-    }
-    
-    _onSetPaintMode(ev, el) {
-        this.uiState.paintMode = el.dataset.mode;
-        this.render();
-    }
-    
-    /**
-     * Load an image as one undo step.
-     * @param {Function} load  Async function that loads the image.
-     */
-    async _recordImageLoad(load) {
-        this._commitChange(); // Don't merge into a change that's still open
-        this._beginChange();
-        try {
-            await load();
-        } finally {
-            this._commitChange();
-        }
-    }
-
-    _onClearPaint(ev) {
-        if(!this.paintBuffer) return;
-        const ctx = this._editBuffer("paintBuffer").getContext("2d");
-        ctx.clearRect(0, 0, this.paintBuffer.width, this.paintBuffer.height);
-        this.drawAll();
-    }
-
-    drawTokenSandwich(targetCtx = null, isExport = false) {
-        // if (!this.canvasToken || !this.ctxToken) return;
-        // Allow rendering to offscreen canvas
-        if (!targetCtx && (!this.canvasToken || !this.ctxToken)) return;
-        
-        const ctx = targetCtx || this.ctxToken;
-        const state = this.uiState.token;
-        const size = this.resolution;
-        
-        // ----------------------------------------------------
-        // PREPARE GEOMETRY
-        // ----------------------------------------------------
-        // Dynamic Ring Scale:
-        // By default, Resolution = 1 Grid Unit.
-        // If scale is 1.5, Canvas Size = Resolution * 1.5.
-        // But the RING itself must remain at Resolution size (centered).
-        
-        const ringScale = this.uiState.dynamicRingScale || 1.0;
-        const canvasSize = Math.round(size * ringScale);
-        
-        if (this.canvasToken.width !== canvasSize || this.canvasToken.height !== canvasSize) {
-            this.canvasToken.width = canvasSize;
-            this.canvasToken.height = canvasSize;
-        }
-        
-        // Clean Slate (New Size)
-        ctx.clearRect(0, 0, canvasSize, canvasSize);
-
-        const fState = state.frame;
-        // Center acts as the anchor (Offset by canvas center)
-        const cx = canvasSize/2 + fState.transforms.x;
-        const cy = canvasSize/2 + fState.transforms.y;
-        
-        // Ring Radius is based on BASE RESOLUTION (Grid Unit), not canvas size
-        const r = (size/2) * fState.transforms.scale; 
-
-        // ----------------------------------------------------
-        // RENDER LAYERS (Order: BG -> Char-In-Hole -> Frame -> Char-Pop-Out)
-        // ----------------------------------------------------
-        
-        ctx.save();
-        
-        // 1. Background (Clipped to Circle)
-        if (state.fx.backgroundColor || (state.background?.active && this.backgroundBuffer)) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.arc(cx, cy, Math.max(0, r), 0, Math.PI * 2);
-            ctx.clip();
-            
-            if (state.fx.backgroundColor && !this.uiState.isEraserActive) {
-                 ctx.fillStyle = state.fx.backgroundColor;
-                 ctx.fill();
-            }
-            if (state.background?.active && this.backgroundBuffer) {
-                const bgState = state.background;
-                ctx.translate(canvasSize/2 + bgState.transforms.x, canvasSize/2 + bgState.transforms.y);
-                ctx.rotate((bgState.transforms.rotation * Math.PI) / 180);
-                ctx.scale(bgState.transforms.scale, bgState.transforms.scale);
-                this._drawLayerBuffer(ctx, this.backgroundBuffer);
-            }
-            ctx.restore();
-        }
-
-        // 1.5 PAINT LAYER (Painted manually) - Merged on top of Background
-        if (this.paintBuffer && this._bufferHasContent(this.paintBuffer)) {
-            ctx.save();
-             // CLIP to Circle (same as BG)
-            ctx.beginPath();
-            ctx.arc(cx, cy, Math.max(0, r), 0, Math.PI * 2);
-            ctx.clip();
-            
-            // Draw Paint
-            ctx.drawImage(this.paintBuffer, 0, 0); // Paint buffer is canvasSize
-            
-            ctx.restore();
-        }
-
-        // 2. Character (Part 1: Inside the Hole)
-        // This draws the character UNDER the frame, so edges are hidden by the ring.
-        if (this.tokenBuffer) {
-            ctx.save();
-            // CLIP to Circle
-            ctx.beginPath();
-            ctx.arc(cx, cy, Math.max(0, r), 0, Math.PI * 2);
-            ctx.clip();
-            
-            // Draw Character (cached art layer)
-            const art = this._artLayer(canvasSize);
-            const breaksOut = this.popOutBuffer && this.uiState.hasPopOutContent;
-            if (breaksOut) {
-                // Leave out the Break Out areas: step 4 draws them over the frame, and drawing them twice would
-                // darken soft edges and the shadow (a visible seam along a preset's edge)
-                if ((this.popOutBuffer.width !== canvasSize) || (this.popOutBuffer.height !== canvasSize)) {
-                    this.popOutBuffer.width = canvasSize;
-                    this.popOutBuffer.height = canvasSize;
-                }
-                const hole = this._scratch("hole", canvasSize);
-                const holeCtx = hole.getContext("2d");
-                holeCtx.drawImage(art, 0, 0);
-                holeCtx.globalCompositeOperation = "destination-out";
-                holeCtx.drawImage(this.popOutBuffer, 0, 0);
-                holeCtx.globalCompositeOperation = "source-over";
-                ctx.drawImage(hole, 0, 0);
-            }
-            else ctx.drawImage(art, 0, 0);
-            
-            ctx.restore();
-        }
-
-        // 3. Draw The Frame (The Ring)
-        // SKIP if Exporting OR if using Foundry Ring (since we only show guide)
-        const usingFoundryRing = this.uiState.useFoundryRing;
-        
-        // VISUAL GUIDE: If using Foundry Ring use dashed line
-        if (usingFoundryRing && !isExport && !this._ringPreview) {
-             ctx.save();
-             ctx.translate(canvasSize/2 + fState.transforms.x, canvasSize/2 + fState.transforms.y);
-             ctx.rotate((fState.transforms.rotation * Math.PI) / 180);
-             ctx.scale(fState.transforms.scale, fState.transforms.scale);
-             
-             ctx.beginPath();
-             ctx.strokeStyle = "rgba(255, 255, 255, 0.8)";
-             ctx.lineWidth = 2;
-             ctx.setLineDash([5, 5]); // Dashed Line
-             ctx.arc(0, 0, size/2 - 2, 0, Math.PI * 2); // Slightly inside
-             ctx.stroke();
-             
-             ctx.strokeStyle = "rgba(0, 0, 0, 0.5)";
-             ctx.lineWidth = 1;
-             ctx.setLineDash([]); // Solid contrast
-             ctx.stroke();
-             
-             ctx.restore();
-        }
-
-        // Only draw the ACTUAL frame buffer if we are NOT using Foundry Ring
-        // (And implicitly not exporting with skipFrame logic, but usingFoundryRing covers both now)
-        if (this.frameBuffer && !usingFoundryRing) {
-            ctx.save();
-            ctx.translate(canvasSize/2 + fState.transforms.x, canvasSize/2 + fState.transforms.y);
-            ctx.rotate((fState.transforms.rotation * Math.PI) / 180);
-            ctx.scale(fState.transforms.scale, fState.transforms.scale);
-            // Draw Buffer instead of Image
-            // We draw it at SIZE (Rez), centered.
-            ctx.drawImage(this.frameBuffer, -size/2, -size/2, size, size); 
-            ctx.restore();
-        }
-        
-        // 3.5 Break Out guide: while the Break Out brush is on, show the art hidden by the frame or outside the
-        // circle faintly, so it's clear what there is to break out (not exported)
-        if (this.uiState.isPopOutActive && this.tokenBuffer && !isExport) {
-            // Where the art is visible: the circle minus the frame's opaque pixels
-            const visible = this._scratch("ghostMask", canvasSize);
-            const vCtx = visible.getContext("2d");
-            vCtx.beginPath();
-            vCtx.arc(cx, cy, Math.max(0, r), 0, Math.PI * 2);
-            vCtx.fill();
-            if (this.frameBuffer && !usingFoundryRing) {
-                vCtx.save();
-                vCtx.globalCompositeOperation = "destination-out";
-                vCtx.translate(cx, cy);
-                vCtx.rotate((fState.transforms.rotation * Math.PI) / 180);
-                vCtx.scale(fState.transforms.scale, fState.transforms.scale);
-                vCtx.drawImage(this.frameBuffer, -size/2, -size/2, size, size);
-                vCtx.restore();
-            }
-            // The rest of the art, without the areas already broken out (step 4 draws them in full)
-            const ghost = this._scratch("ghost", canvasSize);
-            const gCtx = ghost.getContext("2d");
-            gCtx.drawImage(this._artLayer(canvasSize), 0, 0);
-            gCtx.globalCompositeOperation = "destination-out";
-            gCtx.drawImage(visible, 0, 0);
-            if (this.popOutBuffer && this.uiState.hasPopOutContent) gCtx.drawImage(this.popOutBuffer, 0, 0);
-            gCtx.globalCompositeOperation = "source-over";
-            ctx.save();
-            ctx.globalAlpha = BREAK_OUT_GUIDE_ALPHA;
-            ctx.drawImage(ghost, 0, 0);
-            ctx.restore();
-        }
-
-        // 4. Character (Part 2: Pop-Out / Brush Only)
-        // This draws ONLY the parts painted by the brush, ON TOP of the frame.
-        // We now check uiState.hasPopOutContent to avoid running this on empty buffers
-        if (this.tokenBuffer && this.popOutBuffer && this.uiState.hasPopOutContent) {
-             ctx.save();
-             
-             // Art layer (cached, with shadow) on a reusable scratch canvas
-             const charC = this._scratch("popout", canvasSize);
-             const charCtx = charC.getContext("2d");
-             charCtx.drawImage(this._artLayer(canvasSize), 0, 0);
-             
-             // Apply MASK (Destination-In) using ONLY the Brush Buffer
-             charCtx.globalCompositeOperation = "destination-in";
-             // PopOut Buffer defaults to Resolution Size currently. 
-             // We align it to center.
-             // Ensure PopOut Buffer matches Canvas Size (Resize clears it!)
-             if (this.popOutBuffer.width !== canvasSize || this.popOutBuffer.height !== canvasSize) {
-                 this.popOutBuffer.width = canvasSize;
-                 this.popOutBuffer.height = canvasSize;
-             }
-             
-             charCtx.drawImage(this.popOutBuffer, 0, 0);
-             charCtx.globalCompositeOperation = "source-over";
-             
-             // Draw Result onto Main Canvas (Over Frame)
-             ctx.drawImage(charC, 0, 0);
-             
-             ctx.restore();
-        }
-        
-        // Pop-Out Mask Overlay (Visual Guide)
-        if (this.uiState.isPopOutActive && this.popOutBuffer && !isExport) {
-            ctx.save();
-            ctx.globalAlpha = 0.3;
-             // Ensure alignment (resize only if needed, though usually handled above)
-             if (this.popOutBuffer.width !== canvasSize) {
-                 this.popOutBuffer.width = canvasSize;
-                 this.popOutBuffer.height = canvasSize;
-             }
-             ctx.drawImage(this.popOutBuffer, 0, 0);
-            ctx.restore();
-        }
-
-
-        ctx.restore();
-    }
-
-    /**
-     * Draw the art layer with its shadow and transforms, centred on the token canvas.
-     * @param {CanvasRenderingContext2D} ctx
-     * @param {object} state      `uiState.token`
-     * @param {number} canvasSize
-     */
-    _drawCharacter(ctx, state, canvasSize) {
-        ctx.save();
-        if (state.fx.shadowBlur > 0) {
-            ctx.shadowColor = state.fx.shadowColor;
-            ctx.shadowBlur = state.fx.shadowBlur;
-        }
-        ctx.translate(canvasSize/2 + state.transforms.x, canvasSize/2 + state.transforms.y);
-        ctx.rotate((state.transforms.rotation * Math.PI) / 180);
-        ctx.scale(state.transforms.scale, state.transforms.scale);
-        this._drawLayerBuffer(ctx, this.tokenBuffer);
-        ctx.restore();
-    }
-
-    /**
-     * Fill the Break Out mask with a preset area, replacing what was painted. Refine it with the brush afterwards.
-     * - top: everything above the frame's centre line
-     * - bottom: everything below it
-     * - all: the whole image
-     * @param {Event} event
-     * @param {HTMLElement} target  Carries `data-preset`.
-     */
-    _onPopOutPreset(event, target) {
-        if (!this.popOutBuffer) return ui.notifications.warn(loc("NoImageForLayer"));
-        const ringScale = this.uiState.dynamicRingScale || 1.0;
-        const canvasSize = Math.round(this.resolution * ringScale);
-        const buffer = this._editBuffer("popOutBuffer");
-        if ((buffer.width !== canvasSize) || (buffer.height !== canvasSize)) {
-            buffer.width = canvasSize;
-            buffer.height = canvasSize;
-        }
-        const ctx = buffer.getContext("2d");
-        ctx.clearRect(0, 0, canvasSize, canvasSize);
-        ctx.fillStyle = "#ffffff";
-        const cy = (canvasSize / 2) + this.uiState.token.frame.transforms.y;
-        const centre = Math.min(Math.max(Math.round(cy), 0), canvasSize);
-        switch (target.dataset.preset) {
-            case "top": ctx.fillRect(0, 0, canvasSize, centre); break;
-            case "bottom": ctx.fillRect(0, centre, canvasSize, canvasSize - centre); break;
-            case "all": ctx.fillRect(0, 0, canvasSize, canvasSize); break;
-            default: return;
-        }
-        this.uiState.hasPopOutContent = true;
-        this.drawTokenSandwich();
-    }
-
-    drawToken() {
-        this.drawTokenSandwich();
-    }
-
-    _bufferHasContent(canvas) {
-        // Quick check if canvas is empty? 
-        // For now assume yes if we are using it.
-        // Performance heavy to check pixels every frame.
-        return true; 
-    }
-
-    drawAvatar() {
-        if (!this.canvasAvatar || !this.ctxAvatar) return;
-        const ctx = this.ctxAvatar;
-        const state = this.uiState.avatar;
-        
-        const ratio = this.uiState.avatarAspectRatio || 1.0;
-        const width = this.resolution;
-        const height = this.resolution * ratio;
-        
-        if (this.canvasAvatar.width !== width || this.canvasAvatar.height !== height) {
-             this.canvasAvatar.width = width;
-             this.canvasAvatar.height = height;
-        }
-
-        ctx.clearRect(0, 0, width, height);
-        ctx.save();
-
-        // Background
-        if (state.fx.backgroundColor) {
-             ctx.fillStyle = state.fx.backgroundColor;
-             ctx.fillRect(0, 0, width, height);
-        }
-
-        // Image
-        if (this.avatarBuffer) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(0, 0, width, height);
-            ctx.clip();
-            
-            // Center is width/2, height/2
-            ctx.translate(width/2 + state.transforms.x, height/2 + state.transforms.y);
-            ctx.rotate((state.transforms.rotation * Math.PI) / 180);
-            ctx.scale(state.transforms.scale, state.transforms.scale);
-            
-            this._drawLayerBuffer(ctx, this.avatarBuffer);
-            ctx.restore();
-        }
-        ctx.restore();
-    }
-
-    /* ------------------------------------------- */
-    /*  Interactive Canvas                         */
-    /* ------------------------------------------- */
-
-    _onCanvasMouseDown(event, viewName) {
-        event.preventDefault(); 
-        this._isDragging = true;
-        this._activeDragView = viewName;
-        this._dragStart = { x: event.clientX, y: event.clientY };
-        // Layer positions are in canvas pixels, the mouse moves in screen pixels: the preview is usually shown
-        // smaller than the canvas, so a drag is scaled to keep the art under the cursor
-        const canvas = event.currentTarget;
-        const shown = canvas?.getBoundingClientRect?.();
-        this._dragScale = (shown?.width && shown?.height) ? { x: canvas.width / shown.width, y: canvas.height / shown.height } : { x: 1, y: 1 };
-        
-        // Everything until the mouse is released (a brush stroke or a drag) is one undo step
-        this._beginChange();
-        this._pointerChange = true;
-
-        // Store initial transform of the Dragged View, respecting Active Layer
-        if (viewName === 'token') {
-             if (this.uiState.activeLayer === 'background') {
-                 this._lastTransform = { ...this.uiState.token.background.transforms };
-             } else if (this.uiState.activeLayer === 'frame') {
-                 this._lastTransform = { ...this.uiState.token.frame.transforms };
-             } else {
-                 this._lastTransform = { ...this.uiState.token.transforms };
-             }
-        } else {
-             this._lastTransform = { ...this.uiState[viewName].transforms };
-        }
-        
-        // Auto-activate this view if needed
-        // this._setActiveView(viewName); // Maybe redundant if we are already seeing it
-    }
-
-    /* ------------------------------------------- */
-    /*   Canvas Interaction (Brush / Eraser)       */
-    /* ------------------------------------------- */
-
-    _onCanvasMouseMove(event) {
-        // Painting Security Check: Only paint if we started clicking ON the canvas
-        // This prevents sliders from triggering paint logic when dragging over canvas
-        if (!this.isCanvasPainting) return;
-        
-        // Double Check: If we are hovering an input, ignore (Safety Net)
-        if (event.target.tagName === 'INPUT' || event.target.closest('.control-group')) return;
-
-        // 0.5 paint brush (Color)
-        if (this.uiState.isPaintActive && (event.buttons === 1)) {
-             event.preventDefault();
-             // Only works on Token View
-             if (this.uiState.activeView !== 'token') return;
-             
-             if (!this.canvasToken || !this.paintBuffer) return;
-             const r = this.canvasToken.getBoundingClientRect();
-             const mx = event.clientX - r.left;
-             const my = event.clientY - r.top;
-             
-             // Map Mouse -> Canvas Coords
-             const width = this.canvasToken.width;
-             const height = this.canvasToken.height;
-             const scaleX = width / r.width;
-             const scaleY = height / r.height;
-             
-             const canvasX = mx * scaleX;
-             const canvasY = my * scaleY;
-             
-             const ctx = this._editBuffer("paintBuffer").getContext("2d");
-             ctx.save();
-             
-             // MODE LOGIC
-             if (this.uiState.paintMode === 'remove') {
-                 ctx.globalCompositeOperation = "destination-out"; // Erase paint
-             } else {
-                 ctx.globalCompositeOperation = "source-over"; // Add paint
-                 ctx.fillStyle = this.uiState.paintColor;
-             }
-             
-             ctx.beginPath();
-             ctx.arc(canvasX, canvasY, this.uiState.paintSize / 2, 0, Math.PI * 2);
-             ctx.fill();
-             ctx.restore();
-             
-             this._requestDraw();
-             return;
-        }
-
-        // 0. POP-OUT BRUSH (Handle if Token View + PopOut Active + Button Down)
-        // This is a "Masking" brush. Painting White reveals the image on top of frame.
-        if (this.uiState.isPopOutActive && (event.buttons === 1)) {
-             // console.log("PopOut Brush Active"); 
-             event.preventDefault();
-             // Only works on Token View
-             if (this.uiState.activeView !== 'token') return;
-             
-             if (!this.canvasToken || !this.popOutBuffer) return;
-             const r = this.canvasToken.getBoundingClientRect();
-             const mx = event.clientX - r.left;
-             const my = event.clientY - r.top;
-             
-             // Map Mouse -> Canvas Coords
-             const width = this.canvasToken.width;
-             const height = this.canvasToken.height;
-             const scaleX = width / r.width;
-             const scaleY = height / r.height;
-             
-             const canvasX = mx * scaleX;
-             const canvasY = my * scaleY;
-             
-             const ctx = this._editBuffer("popOutBuffer").getContext("2d");
-             ctx.save();
-             
-             // MODE LOGIC
-             if (this.uiState.popOutMode === 'remove') {
-                 ctx.globalCompositeOperation = "destination-out"; // Erase mask
-             } else {
-                 ctx.globalCompositeOperation = "source-over"; // Add mask (White)
-                 ctx.fillStyle = "#ffffff";
-             }
-             
-             ctx.beginPath();
-             ctx.arc(canvasX, canvasY, this.uiState.popOutSize / 2, 0, Math.PI * 2);
-             ctx.fill();
-             ctx.restore();
-             
-             this.uiState.hasPopOutContent = true; // Mark as dirty
-             this._requestDraw();
-             return;
-        }
-
-        // 1. STANDARD ERASER (Handle regardless of Drag state if Eraser is Active + Button Down)
-        // Only if PopOut is NOT active
-        if (this.uiState.isEraserActive && (event.buttons === 1) && !this.uiState.isPopOutActive) {
-            event.preventDefault();
-            
-            // Geometric Detection for Robustness
-            const mx = event.clientX;
-            const my = event.clientY;
-            
-            let viewName = null;
-            let canvas = null;
-            
-            // Check Token Canvas
-            if (this.canvasToken) {
-                const r = this.canvasToken.getBoundingClientRect();
-                if (mx >= r.left && mx <= r.right && my >= r.top && my <= r.bottom) {
-                    viewName = 'token';
-                    canvas = this.canvasToken;
-                }
-            }
-            
-            // Check Avatar Canvas (if not found yet)
-            if (!viewName && this.canvasAvatar) {
-                const r = this.canvasAvatar.getBoundingClientRect();
-                if (mx >= r.left && mx <= r.right && my >= r.top && my <= r.bottom) {
-                    viewName = 'avatar';
-                    canvas = this.canvasAvatar;
-                }
-            }
-            
-            if (!viewName) return;
-
-        // Select active buffer based on DETECTED view AND Active Layer
-        let bufferKey;
-        let state = null;
-
-        if (viewName === 'token') {
-            if (this.uiState.activeLayer === 'background') {
-                 bufferKey = "backgroundBuffer";
-                 state = this.uiState.token.background;
-            } else if (this.uiState.activeLayer === 'frame') {
-                 bufferKey = "frameBuffer";
-                 state = this.uiState.token.frame;
-            } else {
-                 bufferKey = "tokenBuffer";
-                 state = this.uiState.token; // Character state
-            }
-        } else {
-             bufferKey = "avatarBuffer";
-             state = this.uiState.avatar;
-        }
-        const targetBuffer = this._editBuffer(bufferKey);
-
-        if (!targetBuffer) return;
-        if (!canvas) return;
-
-        const rect = canvas.getBoundingClientRect();
-        const mouseX = event.clientX - rect.left;
-        const mouseY = event.clientY - rect.top;
-        
-        // Map Mouse -> Canvas Internal Coordinates
-        const width = canvas.width; 
-        const height = canvas.height;
-        const scaleX = width / rect.width;
-        const scaleY = height / rect.height;
-        
-        const canvasX = mouseX * scaleX;
-        const canvasY = mouseY * scaleY;
-
-        // Map Canvas -> Source Image Coordinates (Inverse Transform)
-        // Center depends on View Size
-        let cx = 0;
-        let cy = 0;
-        
-        if (viewName === 'token') {
-             const ringScale = this.uiState.dynamicRingScale || 1.0;
-             cx = (this.resolution * ringScale) / 2;
-             cy = (this.resolution * ringScale) / 2;
-        } else {
-             // Avatar
-             const ratio = this.uiState.avatarAspectRatio || 1.0;
-             cx = this.resolution / 2;
-             cy = (this.resolution * ratio) / 2;
-        }
-
-        // Apply Inverse Translation
-        let dx = canvasX - (cx + state.transforms.x);
-        let dy = canvasY - (cy + state.transforms.y);
-        
-        // Apply Inverse Rotation
-        const rad = (-state.transforms.rotation * Math.PI) / 180;
-        const rx = dx * Math.cos(rad) - dy * Math.sin(rad);
-        const ry = dx * Math.sin(rad) + dy * Math.cos(rad);
-        
-        // Map to Image Coordinates (Center origin -> TopLeft origin)
-        // CRITICAL FIX: We must account for the ratio between the "Rendered Size" (e.g. 512px) and the "Actual Buffer Size" (e.g. 2048px).
-        // The previous logic assumed 1:1 mapping (or depended on user scaling), which broke high-res frames forced into 512px boxes.
-
-        let renderW, renderH;
-
-        if (viewName === 'token') {
-             // 1. Determine how this layer was drawn (Logic matches drawTokenSandwich)
-             const size = this.resolution; // 512
-             
-             if (this.uiState.activeLayer === 'frame') {
-                 // Frame is uniquely forced to Square (size x size)
-                 renderW = size;
-                 renderH = size;
-             } else {
-                 // Character and Background are drawn at their original image size (centered)
-                 ({ width: renderW, height: renderH } = originalSize(targetBuffer));
-             }
-        } else {
-            // Avatar View: drawn at the original image size, centered
-             ({ width: renderW, height: renderH } = originalSize(targetBuffer));
-        }
-
-        const ratioX = targetBuffer.width / renderW;
-        const ratioY = targetBuffer.height / renderH;
-
-        // Apply Ratio
-        const rxScaled = rx * ratioX; // Scale the "rotated distance" by the resolution ratio
-        const ryScaled = ry * ratioY;
-
-        // Apply User Scale (Inverse)
-        // Note: state.transforms.scale was applied to the Rendered output. 
-        // So zooming IN (2.0) means we see LESS pixels. 
-        // Mouse moves 10px -> matches 5px of image.
-        const sx = rxScaled / state.transforms.scale;
-        const sy = ryScaled / state.transforms.scale;
-        
-        const imgX = sx + (targetBuffer.width / 2);
-        const imgY = sy + (targetBuffer.height / 2);
-
-        // Adjust Brush Radius to match Buffer Resolution
-        // If buffer is HUGE, a 50px brush needs to be larger in pixel-space to look same size?
-        // Wait, if I zoom in, brush stays screen-relative (constant visual size)?
-        // Yes, usually.
-        // So brushRadius (pixels on buffer) = (ScreenBrushSize * Ratio) / Zoom
-        const eSize = this.uiState.eraserSize;
-        let brushRadius = (eSize / 2);
-        
-        // We take the average ratio if non-square? usually square brush.
-        // Just use X ratio
-        brushRadius = (brushRadius * ratioX) / state.transforms.scale;
-
-        const ctx = targetBuffer.getContext("2d");
-        ctx.save();
-
-            if (this.uiState.eraserMode === 'add') {
-                // RESTORE (Magic!)
-                // Determine Source based on Layer
-                let sourceImg = null;
-                if (viewName === 'token') {
-                    if (this.uiState.activeLayer === 'background') sourceImg = this.originalBackgroundImage;
-                    else if (this.uiState.activeLayer === 'frame') sourceImg = this.originalFrameImage;
-                    else sourceImg = this.originalImage;
-                } else {
-                    sourceImg = this.originalImage;
-                }
-
-                if (sourceImg) {
-                     ctx.globalCompositeOperation = "source-over"; // Default
-                     ctx.beginPath();
-                     ctx.arc(imgX, imgY, brushRadius, 0, Math.PI * 2);
-                     ctx.clip(); // Restrict drawing to this circle
-                     
-                     // Draw ORIGINAL image
-                     // Note: We assume the buffer size matches the original image size exactly
-                     // which it does because _createBufferFromImage sets canvas size to img size.
-                     
-                     // Optimization: Use Source-In or just drawImage
-                     // For 'frame', the buffer might be different size if we swapped frames? 
-                     // No, _loadFrameImage resets buffer.
-                     
-                     ctx.drawImage(sourceImg, 0, 0, targetBuffer.width, targetBuffer.height);
-                }
-            } else {
-                 // ERASE (remove)
-                ctx.globalCompositeOperation = "destination-out";
-                ctx.beginPath();
-                ctx.arc(imgX, imgY, brushRadius, 0, Math.PI * 2); 
-                ctx.fill();
-            }
-
-            ctx.restore();
-
-            // Repaint on the next frame (only the visible view is drawn)
-            this._requestDraw();
-            
-            return;
-        }
-
-        // 2. DRAG (Pan) - Only if NOT erasing
-        if (!this._isDragging || !this._activeDragView) return;
-        // If Eraser is active, do NOT drag
-        if (this.uiState.isEraserActive) return;
-
-        event.preventDefault();
-        
-        const view = this._activeDragView;
-        let targetTransforms;
-
-        if (view === 'token') {
-             if (this.uiState.activeLayer === 'background') {
-                 targetTransforms = this.uiState.token.background.transforms;
-             } else if (this.uiState.activeLayer === 'frame') {
-                 targetTransforms = this.uiState.token.frame.transforms;
-             } else {
-                 targetTransforms = this.uiState.token.transforms;
-             }
-        } else {
-            targetTransforms = this.uiState[view].transforms;
-        }
-
-        const scale = this._dragScale ?? { x: 1, y: 1 };
-        const dx = (event.clientX - this._dragStart.x) * scale.x;
-        const dy = (event.clientY - this._dragStart.y) * scale.y;
-        
-        targetTransforms.x = this._lastTransform.x + dx;
-        targetTransforms.y = this._lastTransform.y + dy;
-        
-        this._requestDraw({ syncUI: true });
-    }
-    
-    _onCanvasMouseUp(event) {
-        this.isCanvasPainting = false;
-        if (this._pointerChange) {
-            this._pointerChange = false;
-            this._commitChange();
-        }
-        this._isDragging = false;
-        this._activeDragView = null;
-    }
-
-    /**
-     * Zoom the active layer with the mouse wheel or the trackpad. The change follows the size of the gesture
-     * (trackpads send many small events, a mouse wheel few large ones), so it feels the same on both. Pinching
-     * arrives as ctrl+wheel with small deltas and zooms faster per pixel.
-     * @param {WheelEvent} event
-     * @param {"token"|"avatar"} viewName
-     */
-    _onCanvasWheel(event, viewName) {
-        event.preventDefault();
-        // One undo step per burst of wheel events
-        this._beginChange();
-        clearTimeout(this._wheelTimer);
-        this._wheelTimer = setTimeout(() => this._commitChange(), 400);
-
-        let delta = event.deltaY;
-        if (event.deltaMode === WheelEvent.DOM_DELTA_LINE) delta *= 16;
-        else if (event.deltaMode === WheelEvent.DOM_DELTA_PAGE) delta *= 400;
-        delta = Math.max(-200, Math.min(200, delta)); // One very large event shouldn't jump
-        const perPixel = event.ctrlKey ? 0.01 : 0.001; // About 10 % per mouse wheel notch
-        this._zoomLayer(viewName, Math.exp(-delta * perPixel), event.clientX, event.clientY);
-    }
-
-    /**
-     * @param {"token"|"avatar"} viewName
-     * @returns {{x: number, y: number, scale: number, rotation: number}} The transforms of the layer being edited.
-     */
-    _layerTransforms(viewName) {
-        if (viewName === 'token') {
-             if (this.uiState.activeLayer === 'background') return this.uiState.token.background.transforms;
-             if (this.uiState.activeLayer === 'frame') return this.uiState.token.frame.transforms;
-             return this.uiState.token.transforms;
-        }
-        return this.uiState[viewName].transforms;
-    }
-
-    /**
-     * Scale the active layer by `factor`, keeping the point under the mouse in place (the frame always scales
-     * around its centre).
-     * @param {"token"|"avatar"} viewName
-     * @param {number} factor
-     * @param {number} [clientX]
-     * @param {number} [clientY]
-     */
-    _zoomLayer(viewName, factor, clientX, clientY) {
-        if (!Number.isFinite(factor) || (factor <= 0)) return;
-        const t = this._layerTransforms(viewName);
-        const newScale = Math.min(Math.max(t.scale * factor, MIN_LAYER_SCALE), 5.0);
-        const applied = newScale / t.scale;
-        if (applied === 1) return;
-
-        const canvas = (viewName === 'token') ? this.canvasToken : this.canvasAvatar;
-        const isFrame = (viewName === 'token') && (this.uiState.activeLayer === 'frame');
-        if (canvas?.width && !isFrame && Number.isFinite(clientX)) {
-            const rect = canvas.getBoundingClientRect();
-            const inside = rect.width && (clientX >= rect.left) && (clientX <= rect.right) && (clientY >= rect.top) && (clientY <= rect.bottom);
-            if (inside) {
-                // Mouse position and layer origin in canvas pixels
-                const px = (clientX - rect.left) * (canvas.width / rect.width);
-                const py = (clientY - rect.top) * (canvas.height / rect.height);
-                const ox = (canvas.width / 2) + t.x;
-                const oy = (canvas.height / 2) + t.y;
-                t.x = (px - ((px - ox) * applied)) - (canvas.width / 2);
-                t.y = (py - ((py - oy) * applied)) - (canvas.height / 2);
-            }
-        }
-        t.scale = newScale;
-        this._requestDraw({ syncUI: true });
-    }
-
-    _getLayerState() {
-        const view = this.uiState.activeView;
-        let state = this.uiState[view];
-        if (view === 'token') {
-            if (this.uiState.activeLayer === 'background') return this.uiState.token.background;
-            else if (this.uiState.activeLayer === 'frame') return this.uiState.token.frame;
-            else return this.uiState.token; // Character layer
-        }
-        return state; // Avatar view
-    }
-
-    _updateTransformUI() {
-        // Updates the sliders/inputs to match the current state (called after switching layers/views)
-        const state = this._getLayerState();
-        if (!state) return; // Should handle avatar vs token logic
-        
-        const html = this.element;
-        
-        const setVal = (name, val) => {
-            // Zooming and dragging keep exact values; show them rounded
-            if (typeof val === "number") val = (name === "scale") ? Math.round(val * 100) / 100 : Math.round(val);
-            const input = html.querySelector(`input[name='${name}']`);
-            if (input) input.value = val;
-            
-            // Update Number Input
-            const numInput = html.querySelector(`.val-input[data-target='${name}']`);
-            if (numInput) numInput.value = val;
-        };
-        
-        setVal("x", state.transforms.x);
-        setVal("y", state.transforms.y);
-        setVal("scale", state.transforms.scale);
-        setVal("rotation", state.transforms.rotation);
-        
-        // Update Brush Sizes inputs too if they exist
-        setVal("eraserSize", this.uiState.eraserSize);
-        setVal("popOutSize", this.uiState.popOutSize);
-        
-        // Special handle for Chroma since it's ID based
-        const chromaSlider = html.querySelector("#chroma-tolerance");
-        if(chromaSlider) chromaSlider.value = this.uiState.chromaTolerance || 50;
-        const chromaInput = html.querySelector(".val-input[data-target='chromaTolerance']");
-        if(chromaInput) chromaInput.value = this.uiState.chromaTolerance || 50;
-
-        // FX are always on the view root (token/avatar), not sub-layers
-        const fxState = this.uiState[this.uiState.activeView].fx;
-        setVal("shadowBlur", fxState.shadowBlur);
-        
-        const shadowColorPicker = this.element.querySelector("color-picker[name='shadowColor']");
-        if (shadowColorPicker) shadowColorPicker.value = fxState.shadowColor;
-        
-        const bgColorPicker = this.element.querySelector("color-picker[name='backgroundColor']");
-        if (bgColorPicker) bgColorPicker.value = fxState.backgroundColor;
-    }
-
-    /* ------------------------------------------- */
-    /*  Actions                                    */
-    /* ------------------------------------------- */
-    
-    _onClose(event, target) {
-        this.close();
-    }
-
-    _onMinimize(event, target) {
-        this.minimize();
-    }
-    
-    _onToggleEraser(event, target) {
-        this.uiState.isEraserActive = !this.uiState.isEraserActive;
-        // Exclusive: Turn off PopOut if Eraser ON
-        if (this.uiState.isEraserActive) this.uiState.isPopOutActive = false;
-        this.render();
-    }
-    
-    _onTogglePopout(event, target) {
-        this.uiState.isPopOutActive = !this.uiState.isPopOutActive;
-        // Exclusive: Turn off Eraser if PopOut ON
-        if (this.uiState.isPopOutActive) {
-            this.uiState.isEraserActive = false;
-            this.uiState.activeView = 'token';
-            this._setActiveView('token');
-        }
-        this.render();
-    }
-    
-    _onSetEraserMode(event, target) {
-        const mode = target.dataset.mode;
-        this.uiState.eraserMode = mode;
-        this.render();
-    }
-    _onSetPopOutMode(event, target) {
-        const mode = target.dataset.mode;
-        this.uiState.popOutMode = mode;
-        this.render();
-    }
-
-    _onTransformChange(event) {
-        const target = event.currentTarget; // The Slider
-        const sourceInput = event.originalTarget; // The Manual Input (if applicable)
-        
-        const prop = target.name;
-        const val = parseFloat(target.value);
-        const view = this.uiState.activeView;
-        
-        // Update Number Display (Manual Input)
-        // Only update if the source was NOT this input (to prevent cursor jumps/overwrites while typing)
-        const numInput = this.element.querySelector(`.val-input[data-target='${prop}']`);
-        if (numInput && numInput !== sourceInput) { 
-             numInput.value = val;
-        }
-
-        // Special handling for brush sizes (Action-less sliders)
-        if (prop === "eraserSize") {
-             this.uiState.eraserSize = val;
-             return;
-        }
-        if (prop === "paintSize") {
-             this.uiState.paintSize = val;
-             return;
-        }
-        if (prop === "popOutSize") {
-             this.uiState.popOutSize = val;
-             return;
-        }
-        if (prop === "chromaTolerance") {
-            this.uiState.chromaTolerance = val;
-            return;
-        }
-
-        // Route based on name
-        if (["scale", "rotation", "x", "y"].includes(prop)) {
-            // Target Background Logic
-            let state = this.uiState[view];
-            if (view === 'token') {
-                if (this.uiState.activeLayer === 'background') state = this.uiState.token.background;
-                else if (this.uiState.activeLayer === 'frame') state = this.uiState.token.frame;
-            }
-
-            state.transforms[prop] = val;
-            
-            this._requestDraw();
-        } else if (["shadowBlur", "shadowColor", "backgroundColor"].includes(prop)) {
-            this._onUpdateFX(event, target);
-        }
-    }
-    
-    _onLayerChange(event) {
-        const val = event.target.value; // 'character' or 'background'
-        this.uiState.activeLayer = val;
-        
-        // Sync sliders to show correct values for the new layer
-        this._updateTransformUI();
-        
-        // If we switch to background, and no background exists, we might want to prompt? 
-        // nah, just let them see 0 values or upload one.
-        
-        // Force re-render to update UI toggles (if HBS relies on activeLayer for other things)
-        this.render();
-    }
-    
-
-
-
-    _onSetLayer(event, target) {
-        const layer = target.dataset.layer;
-        if (!layer) return;
-        this.uiState.activeLayer = layer;
-        this.render(); // Re-render to update UI states (buttons and radio slots)
-    }
-    
-    _onSetView(event, target) {
-        const view = target.dataset.view;
-        this._setActiveView(view);
-    }
-
-    /* ------------------------------------------- */
-    /*  History & Undo                             */
-    /* ------------------------------------------- */
-
-    /**
-     * Copy the picture: the drawing-relevant parts of `uiState` and references to the image buffers. Buffers are
-     * never changed in place while they are part of a snapshot: `_editBuffer` swaps in a copy first.
-     * @returns {object}
-     */
-    _captureSnapshot() {
-        const snapshot = { state: {}, buffers: {}, originals: {}, isLocalSource: this._isLocalSource, bytes: 0 };
-        for (const key of UNDO_STATE_KEYS) snapshot.state[key] = foundry.utils.deepClone(this.uiState[key]);
-        for (const key of BUFFER_KEYS) snapshot.buffers[key] = this[key];
-        for (const key of ORIGINAL_KEYS) snapshot.originals[key] = this[key];
-        return snapshot;
-    }
-
-    _applySnapshot(snapshot) {
-        for (const key of UNDO_STATE_KEYS) this.uiState[key] = foundry.utils.deepClone(snapshot.state[key]);
-        for (const key of BUFFER_KEYS) this[key] = snapshot.buffers[key];
-        for (const key of ORIGINAL_KEYS) this[key] = snapshot.originals[key];
-        this._isLocalSource = snapshot.isLocalSource;
-    }
-
-    /**
-     * Start an undoable change, remembering the picture as it is now. Calls while a change is open join it.
-     */
-    _beginChange() {
-        this._pendingChange ??= { snapshot: this._captureSnapshot(), cloned: new Set() };
-    }
-
-    /**
-     * Close the open change. It becomes an undo step only if the picture actually changed.
-     */
-    _commitChange() {
-        const change = this._pendingChange;
-        this._pendingChange = null;
-        clearTimeout(this._wheelTimer);
-        if (!change || !this._differsFromCurrent(change.snapshot)) return;
-        this._pushStep(this._undoStack, change.snapshot);
-        this._redoStack.length = 0;
-        this._updateUndoButtons();
-    }
-
-    /**
-     * @param {object} snapshot
-     * @returns {boolean} Whether the current picture differs from the snapshot.
-     */
-    _differsFromCurrent(snapshot) {
-        if (BUFFER_KEYS.some(key => snapshot.buffers[key] !== this[key])) return true;
-        if (ORIGINAL_KEYS.some(key => snapshot.originals[key] !== this[key])) return true;
-        return UNDO_STATE_KEYS.some(key => JSON.stringify(snapshot.state[key]) !== JSON.stringify(this.uiState[key]));
-    }
-
-    /**
-     * Get a buffer for drawing into it. The first edit during a change swaps in a copy, so the undo snapshot keeps
-     * the untouched original.
-     * @param {string} key  One of BUFFER_KEYS.
-     * @returns {HTMLCanvasElement|null}
-     */
-    _editBuffer(key) {
-        const buffer = this[key];
-        if (!buffer) return null;
-        this._beginChange();
-        const change = this._pendingChange;
-        if (!change.cloned.has(key)) {
-            this[key] = cloneCanvas(buffer);
-            change.cloned.add(key);
-            change.snapshot.bytes += buffer.width * buffer.height * 4;
-        }
-        this._bumpBuffer(key); // The caller draws into it now
-        return this[key];
-    }
-
-    /**
-     * Run a click or change handler as one undo step (if it changes the picture).
-     * @param {Function} handler
-     * @param {...any} args
-     */
-    async _runHandler(handler, ...args) {
-        if (!UNDOABLE_HANDLERS.has(handler.name)) return handler.call(this, ...args);
-        this._beginChange();
-        try {
-            return await handler.call(this, ...args);
-        } finally {
-            this._commitChange();
-        }
-    }
-
-    _pushStep(stack, snapshot) {
-        stack.push(snapshot);
-        let bytes = stack.reduce((sum, step) => sum + step.bytes, 0);
-        while ((stack.length > UNDO_MAX_STEPS) || ((bytes > UNDO_BYTE_BUDGET) && (stack.length > 1))) {
-            bytes -= stack.shift().bytes;
-        }
-    }
-
-    /**
-     * Step back (or forward) in the history. The current picture goes onto the opposite stack.
-     * @param {object[]} from
-     * @param {object[]} to
-     * @returns {boolean} Whether there was a step.
-     */
-    _stepHistory(from, to) {
-        this._commitChange();
-        const snapshot = from.pop();
-        if (!snapshot) return false;
-        const current = this._captureSnapshot();
-        this._applySnapshot(snapshot);
-        for (const key of BUFFER_KEYS) {
-            const buffer = current.buffers[key];
-            if (buffer && (buffer !== this[key])) current.bytes += buffer.width * buffer.height * 4;
-        }
-        this._pushStep(to, current);
-        this.drawAll();
-        this.render(); // Sliders, frame list and layer controls follow the restored picture
-        return true;
-    }
-
-    _onUndo() {
-        if (!this._stepHistory(this._undoStack, this._redoStack)) ui.notifications.info(loc("NothingToUndo"));
-    }
-
-    _onRedo() {
-        if (!this._stepHistory(this._redoStack, this._undoStack)) ui.notifications.info(loc("NothingToRedo"));
-    }
-
-    _clearHistory() {
-        this._undoStack.length = 0;
-        this._redoStack.length = 0;
-        this._pendingChange = null;
-        this._updateUndoButtons();
-    }
-
-    _updateUndoButtons() {
-        const undo = this.element?.querySelector("[data-action='undo']");
-        const redo = this.element?.querySelector("[data-action='redo']");
-        if (undo) undo.disabled = !this._undoStack.length;
-        if (redo) redo.disabled = !this._redoStack.length;
+        // Ring mode may be back on
+        if (this.picture.state.useFoundryRing && (this.layer === "frame")) this.layer = "art";
+        this.refresh();
     }
 
     /**
@@ -2261,711 +1041,250 @@ export class QuickTokenStudio extends HandlebarsApplicationMixin(ApplicationV2) 
      * field has focus.
      * @param {KeyboardEvent} event
      */
-    _onKeyDown(event) {
-        if (!this.rendered || (ui.activeWindow !== this)) return;
-        if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+    #onKeyDown = event => {
+        if (this.picking && (event.key === "Escape") && this.#isActive) {
+            event.preventDefault();
+            event.stopImmediatePropagation(); // Otherwise Escape closes the window
+            this.picking = false;
+            return this.refresh();
+        }
+        if (!this.#isActive || !(event.ctrlKey || event.metaKey) || event.altKey) return;
         const target = event.target;
         const textInput = target.isContentEditable || (target.tagName === "TEXTAREA")
             || ((target.tagName === "INPUT") && !["range", "checkbox", "radio", "color", "button"].includes(target.type));
         if (textInput) return;
-        const key = event.key.toLowerCase();
-        let action = null;
-        if (key === "z") action = event.shiftKey ? "redo" : "undo";
-        else if (key === "y") action = "redo";
-        if (!action) return;
+        const pressed = event.key.toLowerCase();
+        if (!["z", "y"].includes(pressed)) return;
         event.preventDefault();
         event.stopImmediatePropagation();
-        if (action === "undo") this._onUndo();
-        else this._onRedo();
+        this.#stepHistory(((pressed === "y") || event.shiftKey) ? "redo" : "undo");
+    };
+
+    /* ------------------------------------------- */
+    /*  Brushes                                    */
+    /* ------------------------------------------- */
+
+    /** @this {QuickTokenStudio} */
+    static #onToggleTool(event, target) {
+        const { tool } = target.dataset;
+        this.tools.active = (this.tools.active === tool) ? null : tool;
+        if (BRUSHES[this.tools.active]?.tokenOnly && (this.view !== "token")) this.view = "token";
+        this.refresh();
     }
 
-    /* ------------------------------------------- */
-    /*  Brush Cursor                               */
-    /* ------------------------------------------- */
+    /** @this {QuickTokenStudio} */
+    static #onSetToolMode(event, target) {
+        this.tools[`${target.dataset.tool}Mode`] = target.dataset.mode;
+        this.render({ parts: ["controls"] });
+    }
 
     /**
-     * @param {"token"|"avatar"} view
-     * @returns {number|null} The active brush's diameter in canvas pixels, or null when no brush paints here.
+     * Fill the Break Out area with a preset, replacing what was painted.
+     * @this {QuickTokenStudio}
      */
-    _brushSize(view) {
-        if (view !== this.uiState.activeView) return null;
-        const s = this.uiState;
-        if (view === "token") {
-            if (s.isPaintActive) return s.paintSize;
-            if (s.isPopOutActive) return s.popOutSize;
-        }
-        if (s.isEraserActive && !s.isPopOutActive) return s.eraserSize;
-        return null;
+    static #onBreakOutPreset(event, target) {
+        if (!this.ready) return;
+        const { picture, history } = this;
+        history.record(() => {
+            const size = picture.tokenSize;
+            const middle = clamp(Math.round((size / 2) + picture.state.layers.frame.y), 0, size);
+            const [top, bottom] = { top: [0, middle], bottom: [middle, size], all: [0, size] }[target.dataset.preset];
+            const ctx = history.edit("breakOut").getContext("2d");
+            ctx.clearRect(0, 0, size, size);
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, top, size, bottom - top);
+            picture.state.hasBreakOut = true;
+        });
+        this.#requestDraw();
+    }
+
+    /**
+     * Clear the paint or Break Out layer.
+     * @this {QuickTokenStudio}
+     */
+    static #onClearLayer(event, target) {
+        if (!this.ready) return;
+        const layer = target.dataset.buffer;
+        this.history.record(() => {
+            const buffer = this.history.edit(layer);
+            buffer.getContext("2d").clearRect(0, 0, buffer.width, buffer.height);
+            if (layer === "breakOut") this.picture.state.hasBreakOut = false;
+        });
+        this.#requestDraw();
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onPickColor() {
+        if (!this.ready) return;
+        if (!this.picture.buffers[this.currentLayer]) return void ui.notifications.warn(loc("NoImageForLayer"));
+        this.picking = !this.picking;
+        this.refresh();
+    }
+
+    /**
+     * Take the color under the mouse from the current layer. Clicks on transparent spots are ignored.
+     * @param {{x: number, y: number}} point  Canvas pixels.
+     */
+    #pickColorAt(point) {
+        const color = this.picture.buffers[this.currentLayer] ? colorAt(this.picture, this.currentLayer, point) : null;
+        if (!color) return;
+        this.tools.chromaColor = color;
+        this.picking = false;
+        this.refresh();
+    }
+
+    /** @this {QuickTokenStudio} */
+    static #onRemoveColor() {
+        if (!this.ready) return;
+        if (!this.picture.buffers[this.currentLayer]) return void ui.notifications.warn(loc("NoImageForLayer"));
+        this.history.record(() => {
+            removeColor(this.history.edit(this.currentLayer), this.tools.chromaColor, this.tools.chromaTolerance);
+        });
+        this.#requestDraw();
     }
 
     /**
      * Show a ring the size of the brush under the mouse.
      * @param {MouseEvent} event
-     * @param {HTMLCanvasElement} canvas
-     * @param {"token"|"avatar"} view
      */
-    _updateBrushCursor(event, canvas, view) {
+    #updateBrushCursor(event) {
+        const canvas = event.target.closest?.(".nts-canvas");
+        const { active } = this.tools;
+        if (!canvas || !active || this.picking || !this.ready) return this.#hideBrushCursor();
         const ring = this.element.querySelector(".nts-brush-cursor");
-        const stage = ring?.parentElement;
-        const size = this._brushSize(view);
-        if (!ring || !size || !canvas.width) return this._hideBrushCursor();
         const rect = canvas.getBoundingClientRect();
-        const stageRect = stage.getBoundingClientRect();
-        const diameter = size * (rect.width / canvas.width);
-        ring.style.width = ring.style.height = `${diameter}px`;
-        ring.style.left = `${event.clientX - stageRect.left}px`;
-        ring.style.top = `${event.clientY - stageRect.top}px`;
-        ring.classList.toggle("remove", this._brushRemoves(view));
+        const stage = ring.parentElement.getBoundingClientRect();
+        ring.style.width = ring.style.height = `${this.tools[`${active}Size`] * (rect.width / canvas.width)}px`;
+        ring.style.left = `${event.clientX - stage.left}px`;
+        ring.style.top = `${event.clientY - stage.top}px`;
+        ring.classList.toggle("remove", this.tools[`${active}Mode`] === "remove");
         ring.hidden = false;
         canvas.classList.add("brush-active");
     }
 
-    /** @returns {boolean} Whether the active brush takes something away (shown as a dashed ring). */
-    _brushRemoves(view) {
-        const s = this.uiState;
-        if ((view === "token") && s.isPaintActive) return s.paintMode === "remove";
-        if ((view === "token") && s.isPopOutActive) return s.popOutMode === "remove";
-        return s.eraserMode !== "add";
-    }
-
-    _hideBrushCursor() {
+    #hideBrushCursor() {
         const ring = this.element?.querySelector(".nts-brush-cursor");
-        if (ring) ring.hidden = true;
-        this.element?.querySelectorAll("canvas.brush-active").forEach(c => c.classList.remove("brush-active"));
+        if (!ring || ring.hidden) return;
+        ring.hidden = true;
+        this.element.querySelectorAll(".brush-active").forEach(c => c.classList.remove("brush-active"));
     }
 
-    _onUpdateFX(event, target) {
-        const prop = target.name;
-        const val = target.type === 'range' ? Number(target.value) : target.value;
-        const view = this.uiState.activeView;
-        
-        this.uiState[view].fx[prop] = val;
-        
-        if (target.type === 'range') {
-             const label = this.element.querySelector(`#val-${prop}`);
-             if(label) label.innerText = `${val}px`;
-        }
-        
-        // Update numeric input for chroma
-        if (prop === 'chromaColor') {
-            const cInput = this.element.querySelector(".val-input[data-target='chromaColor']");
-            if(cInput) cInput.value = val;
-        }
-        
-        this._requestDraw();
+    /* ------------------------------------------- */
+    /*  Mouse                                      */
+    /* ------------------------------------------- */
+
+    /** @returns {{x: number, y: number}} The mouse position in canvas pixels. */
+    #canvasPoint(event, canvas) {
+        const rect = canvas.getBoundingClientRect();
+        return {
+            x: (event.clientX - rect.left) * (canvas.width / rect.width),
+            y: (event.clientY - rect.top) * (canvas.height / rect.height)
+        };
     }
 
-    /**
-     * The art scale at which the art's longer side spans 90 % of the frame (or of the ring in Dynamic Token Ring
-     * mode). Used by Auto-Fit and as the starting size of new art.
-     * @param {"token"|"avatar"} [view="token"]  The avatar view ignores the frame.
-     * @returns {number}
-     */
-    _fitArtScale(view = "token") {
-        if (!this.originalImage) return 1;
-        const { width: imgW, height: imgH } = originalSize(this.originalImage);
-        const imgMax = Math.max(imgW, imgH);
-        if (!imgMax) return 1;
-        const frameScale = ((view === "token") && !this.uiState.useFoundryRing) ? (this.uiState.token.frame.transforms.scale || 1) : 1;
-        return Math.max(Math.round((this.resolution / imgMax) * 0.9 * frameScale * 100) / 100, MIN_LAYER_SCALE);
+    /** Start a brush stroke, or drag the layer when no brush is on. Until the mouse is released it's one undo step. */
+    #onPointerDown(event) {
+        const canvas = event.target.closest(".nts-canvas");
+        if (!canvas || (event.button !== 0) || !this.ready) return;
+        event.preventDefault();
+        event.target.ownerDocument.activeElement?.blur(); // Applies a number field that's being edited
+        if (this.picking) return this.#pickColorAt(this.#canvasPoint(event, canvas));
+        const { active } = this.tools;
+        const layer = this.currentLayer;
+        const buffer = BRUSHES[active]?.tokenOnly ? active : layer;
+        if (active && !this.picture.buffers[buffer]) return void ui.notifications.warn(loc("NoImageForLayer"));
+
+        this.#endPointer();
+        this.history.commit();
+        this.history.begin();
+        const win = canvas.ownerDocument.defaultView;
+        const stop = new AbortController();
+        const { x, y } = this.picture.state.layers[layer];
+        const start = this.#canvasPoint(event, canvas);
+        this.#pointer = { canvas, stop, start, last: start, origin: { x, y }, layer, brush: active, buffer };
+        // On the browser window, so the stroke or drag goes on outside the canvas
+        win.addEventListener("mousemove", this.#onPointerMove.bind(this), { signal: stop.signal });
+        win.addEventListener("mouseup", () => this.#endPointer(), { signal: stop.signal });
+        if (active) this.#paint(start);
     }
 
-    async _onAutoFit() {
-        if (!this.originalImage) return;
-        const scale = this._fitArtScale(this.uiState.activeView);
-        
-        // Apply to CURRENT View (usually Token or Character Layer)
-        const view = this.uiState.activeView;
-        
-        // If we are editing Frame, Auto-Fit resets Frame to 1.0? 
-        // Or fits Frame to Canvas?
-        if (view === 'token' && this.uiState.activeLayer === 'frame') {
-            // Fit Frame to Canvas
-             this.uiState.token.frame.transforms.scale = 1.0;
-             this.uiState.token.frame.transforms.x = 0;
-             this.uiState.token.frame.transforms.y = 0;
-        } else {
-             // Fit Character/Background
-             this.uiState[view].transforms.scale = scale;
-             this.uiState[view].transforms.x = 0;
-             this.uiState[view].transforms.y = 0;
-        }
-        
-        this.drawAll();
-        this._updateTransformUI();
-    }
-    
-    _onReset() {
-        const view = this.uiState.activeView;
-        this.uiState[view].transforms = { x: 0, y: 0, scale: 1, rotation: 0 };
-        this.drawAll();
-        this._updateTransformUI();
+    #onPointerMove(event) {
+        if (!(event.buttons & 1)) return this.#endPointer(); // Released outside the browser window
+        event.preventDefault();
+        const { canvas, start, origin, layer, brush } = this.#pointer;
+        const point = this.#canvasPoint(event, canvas);
+        if (brush) return this.#paint(point);
+        this.history.begin();
+        Object.assign(this.picture.state.layers[layer], { x: origin.x + (point.x - start.x), y: origin.y + (point.y - start.y) });
+        this.#requestDraw({ sync: true });
     }
 
-
-    
-    async _onPickFrameFile() {
-        try {
-            const FilePickerClass = filePickerClass();
-            new FilePickerClass({
-                type: "image",
-                callback: (path) => this._recordImageLoad(async () => {
-                     this.uiState.token.frame.path = path;
-                     if (!this.userFrames.includes(path)) {
-                         this.userFrames.push(path);
-                     }
-                     await this._loadFrameImage(path);
-                     this.render(); 
-                })
-            }).browse();
-        } catch (err) {
-            console.error(`${LOG} FilePicker Error:`, err);
-            ui.notifications.error(loc("FilePickerFailed"));
-        }
-    }
-    
-    _onRemoveFrame(event, target) {
-        this.uiState.token.frame.path = null;
-        this.frameBuffer = null;
-        this.originalFrameImage = null;
-        this.drawAll();
-        // Do not render here if we want to avoid flicker, but we need to update the active state of the list.
-        this.render();
+    #endPointer() {
+        if (!this.#pointer) return;
+        this.#pointer.stop.abort();
+        this.#pointer = null;
+        this.history.commit();
     }
 
-    _onSelectFrame(event, target) {
-        const path = target.dataset.path;
-        // Handle "default" keyword which might be passed safely
-        if (path === "default") {
-             const defaultFrame = game.settings.get(MODULE_ID, "defaultFrame");
-             this.uiState.token.frame.path = defaultFrame;
-             this._loadFrameImage(defaultFrame);
-        } else {
-             this.uiState.token.frame.path = path;
-             this._loadFrameImage(path);
-        }
-        this.render();
-    }
-
-    async _onClearPopout(event, target) {
-        if (!this.popOutBuffer) return;
-        const ctx = this._editBuffer("popOutBuffer").getContext("2d");
-        ctx.clearRect(0, 0, this.popOutBuffer.width, this.popOutBuffer.height);
-        this.drawTokenSandwich();
-    }
-
-    async _onSaveToken(event, target) {
-        if (!this.canvasToken) return;
-        
-        try {
-            // ui.notifications.info("Updating Token...");
-
-            // 1. Upload Source if it's local (dropped/pasted)
-            if (this._isLocalSource && this.originalImage) {
-                // The art as loaded (downscaled if it was very large), saved as WebP
-                const source = (this.originalImage instanceof HTMLCanvasElement)
-                    ? this.originalImage : this._createBufferFromImage(this.originalImage);
-                const blob = await new Promise(resolve => source.toBlob(resolve, "image/webp", 0.92));
-                const fileName = `source_${this.actor.id}_${Date.now()}.webp`;
-                const file = new File([blob], fileName, { type: "image/webp" });
-                
-                const upPath = await this._uploadFile(file);
-                this.uiState.sourcePath = upPath;
-                this._isLocalSource = false;
-            }
-
-            const newScale = this.uiState.dynamicRingScale || 1.0;
-            
-            // Create Export Blob using Temp Canvas
-            // This ensures we can skip the ring if needed
-            const size = Math.round(this.resolution * newScale);
-            const tempC = document.createElement("canvas");
-            tempC.width = size;
-            tempC.height = size;
-            const tempCtx = tempC.getContext("2d");
-            
-            // Draw Scoped
-            this.drawTokenSandwich(tempCtx, true);
-
-            const blob = await new Promise(resolve => tempC.toBlob(resolve, "image/webp", 0.9));
-            const saved = await this._uploadToken(blob);
-            if (!saved) return; // Cancelled in the overwrite dialog
-            const { path: result, fallback } = saved;
-            
-            // Update Prototype & Active Tokens
-            const updates = {
-                "prototypeToken.texture.src": result
-            };
-            
-
-            // Auto-Configure Dynamic Token Ring if enabled
-            if (this.uiState.useFoundryRing) {
-                 // DYNAMIC RING MODE:
-                 // Normalize scale based on padding ratio (0.8 / 1.2) to maintain consistent ring size.
-                 const targetRatio = 0.6666666;
-                 const finalScale = newScale * targetRatio;
-
-                 // 1. Enable Ring
-                 updates["prototypeToken.ring.enabled"] = true;
-                 
-                 // 2. Set Subject Scale
-                 updates["prototypeToken.ring.subject.scale"] = finalScale;
-                 
-                 // 2.5 Ensure Subject Texture uses Main Texture (Set to result explicitly)
-                 updates["prototypeToken.ring.subject.texture"] = result;
-
-                 // 3. Set Global Scale
-                 updates["prototypeToken.texture.scaleX"] = finalScale;
-                 updates["prototypeToken.texture.scaleY"] = finalScale;
-                 
-            } else {
-                 // BAKED RING MODE:
-                 // 1. Disable Ring
-                 updates["prototypeToken.ring.enabled"] = false;
-                 
-                 // 2. Apply Scale to Global Token
-                 updates["prototypeToken.texture.scaleX"] = newScale;
-                 updates["prototypeToken.texture.scaleY"] = newScale;
-            }
-            
-            await this.actor.update(updates);
-            
-            const activeTokens = this.actor.getActiveTokens();
-            const tokenUpdates = activeTokens.map(t => {
-                const update = { 
-                    _id: t.id, 
-                    "texture.src": result
-                };
-                
-                if (this.uiState.useFoundryRing) {
-                    // Normalize scale based on padding ratio
-                    const targetRatio = 0.6666666;
-                    const finalScale = newScale * targetRatio;
-
-                    update["ring.enabled"] = true;
-                    update["ring.subject.scale"] = finalScale;
-                    update["ring.subject.texture"] = result; 
-                    update["texture.scaleX"] = finalScale;
-                    update["texture.scaleY"] = finalScale;
-                } else {
-                    update["ring.enabled"] = false;
-                    update["texture.scaleX"] = newScale; 
-                    update["texture.scaleY"] = newScale;
-                }
-                return update;
-            });
-            
-            if (tokenUpdates.length > 0 && canvas.scene) await canvas.scene.updateEmbeddedDocuments("Token", tokenUpdates);
-            
-            // ui.notifications.info("Token Updated!");
-            
-            // Save state but don't close
-            await this.actor.setFlag(MODULE_ID, "lastState", this.uiState);
-
-            let shownPath = result.split("?")[0];
-            try { shownPath = decodeURIComponent(shownPath); } catch { /* keep as stored */ }
-            ui.notifications.info(loc(fallback ? "TokenSavedFallback" : "TokenSaved", { path: shownPath }));
-            
-        } catch (err) {
-            console.error(err);
-            ui.notifications.error(loc("TokenSaveFailed"));
-        }
-    }
-    
-    async _onApplyChroma(event, target) {
-        
-        const view = this.uiState.activeView;
-        let buffer;
-        
-        // Target Logic
-        let bufferKey;
-        if (view === 'token') {
-             bufferKey = (this.uiState.activeLayer === 'background') ? "backgroundBuffer" : "tokenBuffer";
-        } else {
-             bufferKey = "avatarBuffer";
-        }
-        
-        if (!this[bufferKey]) return ui.notifications.warn(loc("NoImageForLayer"));
-        buffer = this._editBuffer(bufferKey);
-        
-        const colorInput = this.element.querySelector("#chroma-color");
-        const toleranceInput = this.element.querySelector("#chroma-tolerance");
-        
-        const hex = colorInput.value;
-        const tolerance = parseInt(toleranceInput.value);
-        
-        // Convert Hex to RGB
-        const rTarget = parseInt(hex.substring(1,3), 16);
-        const gTarget = parseInt(hex.substring(3,5), 16);
-        const bTarget = parseInt(hex.substring(5,7), 16);
-        
-        const ctx = buffer.getContext("2d");
-        const width = buffer.width;
-        const height = buffer.height;
-        
-        const imageData = ctx.getImageData(0, 0, width, height);
-        const data = imageData.data;
-        
-        // Euclidean color distance, compared squared (no square root per pixel)
-        const limit = tolerance * tolerance;
-        for (let i = 0; i < data.length; i += 4) {
-            if (data[i + 3] === 0) continue; // Already transparent
-            const dr = data[i] - rTarget;
-            const dg = data[i + 1] - gTarget;
-            const db = data[i + 2] - bTarget;
-            if (((dr * dr) + (dg * dg) + (db * db)) < limit) data[i + 3] = 0;
-        }
-        
-        ctx.putImageData(imageData, 0, 0);
-        
-        // Update View
-        // Update View
-        this.drawAll();
-        // ui.notifications.info(`Chroma Key Applied to ${view}.`);
-    }
-    
-    async _onSaveAvatar(event, target) {
-        if (!this.canvasAvatar) return;
-        
-        try {
-            // ui.notifications.info("Updating Avatar...");
-            this.drawAvatar(); // Not redrawn while hidden
-            const blob = await new Promise(resolve => this.canvasAvatar.toBlob(resolve, "image/webp", 0.9));
-            const fileName = `avatar_${this.actor.id}_${Date.now()}.webp`;
-            const file = new File([blob], fileName, { type: "image/webp" });
-            const result = await this._uploadFile(file);
-            
-            // Update Actor Image
-            await this.actor.update({ "img": result });
-            this.uiState.portrait = result; // Changed by the studio itself: keep the session's art
-
-            // ui.notifications.info("Avatar Updated!");
-             // Save state but don't close
-            await this.actor.setFlag(MODULE_ID, "lastState", this.uiState);
-
-        } catch (err) {
-            console.error(err);
-            ui.notifications.error(loc("AvatarSaveFailed"));
-        }
-    }
-
-    _onDeleteBackground(event) {
-        if (this.uiState.token.background) {
-            this.uiState.token.background.active = false;
-            this.uiState.token.background.path = null;
-        }
-        this.backgroundBuffer = null;
-        this.drawToken();
-        this.render();
-    }
-
-    _onRemoveBackgroundColor(event) {
-        // Clear value
-        this.uiState.token.fx.backgroundColor = null;
-        
-        // Update Picker if exists (Visual feedback is limited for color inputs, likely shows black)
-        const picker = this.element.querySelector("input[name='backgroundColor']");
-        if (picker) picker.value = "#000000"; 
-        
-        this.drawAll();
-    }
-
-    _onUploadPortrait(event) {
-        this.uiState.activeView = 'token'; 
-        this.uiState.activeLayer = 'character'; // Force character layer
-        this._onPickSourceFile();
-    }
-
-    _onChangeAvatarRatio(event) {
-        const val = parseFloat(event.target.value);
-        this.uiState.avatarAspectRatio = val;
-        this.drawAvatar(); 
-    }
-
-    _onChangeRingScale(event) {
-        const val = parseFloat(event.target.value);
-        this.uiState.dynamicRingScale = val;
-        
-        // Resize PopOut Buffer if it exists
-        if (this.popOutBuffer) {
-             this._editBuffer("popOutBuffer");
-             const oldSize = this.popOutBuffer.width;
-             const newSize = Math.round(this.resolution * val);
-             
-             // Create temp buffer to save content
-             const temp = document.createElement("canvas");
-             temp.width = oldSize;
-             temp.height = oldSize;
-             const tCtx = temp.getContext("2d");
-             tCtx.drawImage(this.popOutBuffer, 0, 0);
-             
-             // Resize Main Buffer
-             this.popOutBuffer.width = newSize;
-             this.popOutBuffer.height = newSize;
-             const ctx = this.popOutBuffer.getContext("2d");
-             
-             // Redraw centered
-             const off = (newSize - oldSize) / 2;
-             ctx.drawImage(temp, off, off);
-        }
-
-        // Resize Paint Buffer (Same Logic)
-        if (this.paintBuffer) {
-             this._editBuffer("paintBuffer");
-             const oldSize = this.paintBuffer.width;
-             const newSize = Math.round(this.resolution * val);
-             
-             const temp = document.createElement("canvas");
-             temp.width = oldSize;
-             temp.height = oldSize;
-             const tCtx = temp.getContext("2d");
-             tCtx.drawImage(this.paintBuffer, 0, 0);
-             
-             this.paintBuffer.width = newSize;
-             this.paintBuffer.height = newSize;
-             const ctx = this.paintBuffer.getContext("2d");
-             
-             const off = (newSize - oldSize) / 2;
-             ctx.drawImage(temp, off, off);
-        }
-        
-        this.drawToken(); 
-        this._layoutRingPreview();
-    }
-    
-    _onToggleFoundryRing(event) {
-        this.uiState.useFoundryRing = event.target.checked;
-        
-        if (this.uiState.useFoundryRing) {
-            // RESET Frame Settings to defaults to prevent offset bugs
-            this.uiState.token.frame.transforms = {
-                scale: 1.0,
-                x: 0,
-                y: 0,
-                rotation: 0
-            };
-            
-            // If we are currently editing the frame, switch to character layer
-            if (this.uiState.activeLayer === 'frame') {
-                this.uiState.activeLayer = 'character';
-            }
-        }
-        
-        this.drawAll(); 
-        this.render(); // Force UI update to disable/enable controls
-    }
-
-    /**
-     * Upload a file to the storage folder (portraits, uploaded art, work in progress).
-     * @param {File} file
-     * @returns {Promise<string>}
-     */
-    async _uploadFile(file) {
-        const target = storageFolder();
-        await ensureFolder(target);
-        return uploadTo(target, file);
-    }
-
-    /**
-     * Upload a finished token as `<portrait name>-token-<number>.webp`, next to the actor's portrait when the
-     * "Token Location" setting asks for it and that folder can be used, otherwise in the storage folder.
-     * When the folder already has tokens of this portrait, asks whether to overwrite one or save a new number.
-     * @param {Blob} blob
-     * @returns {Promise<{path: string, fallback: boolean}|null>} The stored path, and whether it went to the storage
-     *                                                            folder although the setting asked for the portrait's
-     *                                                            folder. Null when the user cancelled.
-     */
-    async _uploadToken(blob) {
-        const portrait = this.actor.img;
-        const base = tokenBaseName(portrait, this.actor.name.slugify({ strict: true }));
-        const targets = [];
-        if (game.settings.get(MODULE_ID, "tokenLocation") === "portrait") {
-            const nextToPortrait = parseLocation(portrait);
-            if (nextToPortrait) targets.push({ target: nextToPortrait, create: false });
-        }
-        const wantsPortraitFolder = game.settings.get(MODULE_ID, "tokenLocation") === "portrait";
-        targets.push({ target: storageFolder(), create: true });
-
-        let lastError;
-        for (const { target, create } of targets) {
-            let existing;
-            try {
-                if (create) await ensureFolder(target);
-                existing = await tokenFiles(target, base);
-            } catch (err) {
-                lastError = err;
-                console.warn(`${LOG} Could not save the token in ${target.source}:${target.path || "/"}, trying the next folder.`, err);
-                continue;
-            }
-
-            let number = Math.max(0, ...existing.keys()) + 1;
-            let overwrite = false;
-            const replaceable = this._replaceableToken(existing, base, target);
-            if (replaceable) {
-                const choice = await this._askOverwriteToken(existing.get(replaceable), `${base}-token-${number}.webp`);
-                if (!choice) return null;
-                if (choice === "overwrite") {
-                    number = replaceable;
-                    overwrite = true;
-                }
-            }
-
-            // Upload errors aren't caught here: after the user chose a file, quietly saving elsewhere would surprise
-            const file = new File([blob], `${base}-token-${number}.webp`, { type: "image/webp" });
-            const path = await uploadTo(target, file);
-            return { path: overwrite ? withVersion(path) : path, fallback: wantsPortraitFolder && create };
-        }
-        throw lastError;
-    }
-
-    /**
-     * The token file a save could overwrite: the one the actor's prototype token uses when it is one of `existing`,
-     * otherwise the highest number. Only WebP files, since the new token is saved as WebP under the same name.
-     * @param {Map<number, string>} existing  From `tokenFiles`.
-     * @param {string} base
-     * @param {object} target                 The folder `existing` is in.
-     * @returns {number|null}
-     */
-    _replaceableToken(existing, base, target) {
-        const isWebp = n => /\.webp$/i.test(existing.get(n) ?? "");
-        const current = this.actor.prototypeToken?.texture?.src;
-        const currentNumber = current ? tokenNumber(fileName(current), base) : null;
-        if (currentNumber && isWebp(currentNumber) && sameFolder(parseLocation(current), target)) return currentNumber;
-        const numbers = [...existing.keys()].filter(isWebp);
-        return numbers.length ? Math.max(...numbers) : null;
-    }
-
-    /**
-     * Ask whether to overwrite an existing token file or save a new one.
-     * @param {string} existingName  The file that would be overwritten.
-     * @param {string} newName       The file a new save would create.
-     * @returns {Promise<"overwrite"|"new"|null>}  Null when the dialog was closed.
-     */
-    async _askOverwriteToken(existingName, newName) {
-        const esc = foundry.utils.escapeHTML;
-        return foundry.applications.api.DialogV2.wait({
-            window: { title: loc("TokenExistsTitle"), icon: "fa-solid fa-floppy-disk" },
-            content: `<p>${loc("TokenExistsContent", {
-                existing: `<strong>${esc(existingName)}</strong>`,
-                next: `<strong>${esc(newName)}</strong>`
-            })}</p>`,
-            buttons: [
-                { action: "overwrite", label: loc("TokenOverwrite"), icon: "fa-solid fa-file-pen" },
-                { action: "new", label: loc("TokenSaveNew"), icon: "fa-solid fa-file-circle-plus", default: true }
-            ],
-            rejectClose: false,
-            modal: true
+    /** @param {{x: number, y: number}} to  Canvas pixels. */
+    #paint(to) {
+        const { brush, buffer, last } = this.#pointer;
+        const remove = this.tools[`${brush}Mode`] === "remove";
+        paintStroke(this.history, {
+            buffer, remove, size: this.tools[`${brush}Size`], from: last, to,
+            color: (brush === "paint") ? this.tools.paintColor : undefined
         });
-    }
-
-    async _onSaveDefault() {
-         // ui.notifications.info("Defaults saved.");
-    }
-
-    /* ------------------------------------------- */
-    /*  DRAFT PERSISTENCE                          */
-    /* ------------------------------------------- */
-
-    /**
-     * Save the work in progress when the studio closes: the settings (`lastState`) and a WebP draft of each buffer
-     * that differs from its source image. Drafts that are still current aren't uploaded again, the rest upload in
-     * parallel, and the actor is only updated when something changed (an actor update re-renders its sheet for
-     * everyone).
-     */
-    async _saveDraftState() {
-        if (!this.actor) return;
-        try {
-            const previous = this.uiState.drafts ?? {};
-            // Fixed key order, so the comparison below doesn't depend on which upload finished first
-            const drafts = Object.fromEntries(Object.keys(DRAFT_BUFFERS).map(key => [key, null]));
-            const uploads = [];
-            for (const [key, bufferKey] of Object.entries(DRAFT_BUFFERS)) {
-                const buffer = this[bufferKey];
-                if (!buffer || this._pristineBuffers.has(buffer)) {
-                    drafts[key] = null; // Nothing to keep: the source image (or an empty layer) reproduces it
-                    continue;
-                }
-                if (previous[key] && (this._draftSources[key] === buffer)) {
-                    drafts[key] = previous[key]; // Unchanged since that draft was written or loaded
-                    continue;
-                }
-                uploads.push((async () => {
-                    const blob = await new Promise(r => buffer.toBlob(r, "image/webp", 0.9));
-                    const file = new File([blob], `draft_${key === "background" ? "bg" : key}_${this.actor.id}.webp`, { type: "image/webp" });
-                    drafts[key] = await this._uploadFile(file);
-                    this._draftSources[key] = buffer;
-                })());
-            }
-            await Promise.all(uploads);
-
-            this.uiState.drafts = drafts;
-            const lastState = foundry.utils.deepClone(this.uiState);
-            const json = JSON.stringify(lastState);
-            if (json === this._savedStateJSON) return; // Nothing changed since the studio opened or last saved
-            await this.actor.update({ [`flags.${MODULE_ID}`]: { drafts, lastState } });
-            this._savedStateJSON = json;
-        } catch (err) {
-            console.error(`${LOG} Failed to save draft:`, err);
-        }
+        if ((brush === "breakOut") && !remove) this.picture.state.hasBreakOut = true;
+        this.#pointer.last = to;
+        this.#requestDraw();
     }
 
     /**
-     * Remember the frame or ring and the padding for this user, as the starting point for actors that don't have
-     * their own yet. Only written when it changed.
+     * Zoom the current layer with the mouse wheel or the trackpad. The change follows the size of the gesture
+     * (trackpads send many small events, a mouse wheel few large ones), so it feels the same on both. Pinching
+     * arrives as ctrl+wheel with small deltas and zooms faster per pixel.
+     * @param {WheelEvent} event
      */
-    async _saveTokenShape() {
-        try {
-            const { frame } = this.uiState.token;
-            const shape = {
-                frame: { path: frame.path ?? null, transforms: { ...frame.transforms } },
-                useFoundryRing: !!this.uiState.useFoundryRing,
-                dynamicRingScale: this.uiState.dynamicRingScale || 1.0
-            };
-            const previous = game.settings.get(MODULE_ID, "lastTokenShape") ?? {};
-            if (JSON.stringify(previous) === JSON.stringify(shape)) return;
-            await game.settings.set(MODULE_ID, "lastTokenShape", shape);
-        } catch (err) {
-            console.error(`${LOG} Failed to remember the frame and padding:`, err);
-        }
-    }
+    #onWheel(event) {
+        if (!event.target.closest(".canvas-container")) return;
+        event.preventDefault();
+        if (!this.ready || this.#pointer) return;
+        // One undo step per burst of wheel events
+        this.history.begin();
+        clearTimeout(this.#wheelTimer);
+        this.#wheelTimer = setTimeout(() => {
+            if (!this.#pointer) this.history.commit();
+        }, 400);
 
-    /** @returns {object} The draft paths `_saveDraftState` would keep without uploading anything. */
-    _currentDraftPaths() {
-        const previous = this.uiState.drafts ?? {};
-        const drafts = {};
-        for (const [key, bufferKey] of Object.entries(DRAFT_BUFFERS)) {
-            const buffer = this[bufferKey];
-            drafts[key] = (buffer && !this._pristineBuffers.has(buffer) && (this._draftSources[key] === buffer)) ? (previous[key] ?? null) : null;
-        }
-        return drafts;
+        let delta = event.deltaY;
+        if (event.deltaMode === WheelEvent.DOM_DELTA_LINE) delta *= 16;
+        else if (event.deltaMode === WheelEvent.DOM_DELTA_PAGE) delta *= 400;
+        delta = clamp(delta, -200, 200); // One very large event shouldn't jump
+        const perPixel = event.ctrlKey ? 0.01 : 0.001; // About 10 % per mouse wheel notch
+        this.#zoom(Math.exp(-delta * perPixel), event);
     }
 
     /**
-     * Load the drafts into the buffers (in parallel). Afterwards those buffers match their draft files.
+     * Scale the current layer, keeping the point under the mouse in place (the frame always scales around its
+     * centre).
+     * @param {number} factor
+     * @param {MouseEvent} event
      */
-    async _loadDraftState() {
-        const drafts = this.uiState.drafts;
-        if (!drafts) return;
-        await Promise.all(Object.entries(DRAFT_BUFFERS).map(async ([key, bufferKey]) => {
-            const src = drafts[key];
-            const buffer = this[bufferKey];
-            if (!src || !buffer) return;
-            try {
-                const img = await loadImage(withCacheBuster(src)); // Drafts are overwritten in place
-                if (this[bufferKey] !== buffer) return; // Replaced meanwhile
-                const ctx = buffer.getContext("2d");
-                ctx.clearRect(0, 0, buffer.width, buffer.height);
-                ctx.drawImage(img, 0, 0, buffer.width, buffer.height);
-                this._bumpBuffer(bufferKey);
-                this._pristineBuffers.delete(buffer);
-                this._draftSources[key] = buffer;
-            } catch (e) {
-                console.error(`${LOG} Failed to load draft:`, src, e);
-            }
-        }));
-        this.drawAll();
-    }
-    
-    static async submit(event, form, formData) {
+    #zoom(factor, event) {
+        const layer = this.picture.state.layers[this.currentLayer];
+        const scale = clamp(layer.scale * factor, this.picture.minScale, this.picture.maxScale);
+        const applied = scale / layer.scale;
+        if (applied === 1) return;
+        const canvas = this.#canvas(this.view);
+        const rect = canvas.getBoundingClientRect();
+        const inside = (event.clientX >= rect.left) && (event.clientX <= rect.right) && (event.clientY >= rect.top) && (event.clientY <= rect.bottom);
+        if (inside && (this.currentLayer !== "frame")) {
+            const mouse = this.#canvasPoint(event, canvas);
+            const fromCentre = { x: mouse.x - (canvas.width / 2), y: mouse.y - (canvas.height / 2) };
+            layer.x = fromCentre.x - ((fromCentre.x - layer.x) * applied);
+            layer.y = fromCentre.y - ((fromCentre.y - layer.y) * applied);
+        }
+        layer.scale = scale;
+        this.#requestDraw({ sync: true });
     }
 }

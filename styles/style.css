@@ -27,26 +27,22 @@
     overflow: hidden;
 }
 
+/* Header on top, preview and controls next to each other */
 .niks-token-studio .window-content {
     padding: 0;
-    display: flex;
-    flex-direction: column;
+    display: grid;
+    grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) 320px;
+    gap: 0;
     overflow: hidden;
     background: var(--nts-bg);
     color: var(--nts-text);
-}
-
-.niks-token-studio .niks-token-studio-body {
-    display: flex;
-    flex-direction: column;
-    flex: 1;
-    min-height: 0;
 }
 
 /* ----------------------------------------- */
 /*  Header                                   */
 /* ----------------------------------------- */
 .niks-token-studio .nts-app-header {
+    grid-column: 1 / -1;
     background: #111;
     color: #fff;
     padding: 10px 15px;
@@ -111,18 +107,11 @@
     color: #eee;
 }
 
-.niks-token-studio .studio-body {
-    display: flex;
-    flex: 1;
-    overflow: hidden; /* Prevent body scroll, use inner scroll */
-}
-
 /* ----------------------------------------- */
 /*  Single Large View Preview Stage          */
 /* ----------------------------------------- */
 
 .niks-token-studio .preview-stage {
-    flex: 1; /* Take remaining width */
     background: #111;
     position: relative;
     display: flex;
@@ -233,20 +222,21 @@
 }
 
 
-.niks-token-studio .canvas-container canvas.brush-active { cursor: crosshair; }
+.niks-token-studio .canvas-container canvas.brush-active,
+.niks-token-studio .preview-stage.nts-picking .nts-canvas { cursor: crosshair; }
 
 /* Dynamic Token Ring preview: behind the token art, like Foundry draws it */
 .niks-token-studio .canvas-container { position: relative; }
-.niks-token-studio .canvas-container canvas#canvas-token { position: relative; z-index: 1; }
-.niks-token-studio .canvas-container.ring-mode canvas#canvas-token { box-shadow: none; }
+.niks-token-studio .canvas-container canvas[data-view="token"] { position: relative; z-index: 1; }
+.niks-token-studio .canvas-container.ring-mode canvas[data-view="token"] { box-shadow: none; }
 
 /* Hard edge where the token image (with its padding) ends: a light line with a dark line outside, so it shows on
    light and dark art and over the ring preview. An outline doesn't change the canvas size (mouse mapping, ring layout). */
-.niks-token-studio .canvas-container canvas#canvas-token {
+.niks-token-studio .canvas-container canvas[data-view="token"] {
     outline: 1px solid var(--nts-canvas-edge);
     box-shadow: 0 0 0 2px var(--nts-canvas-edge-contrast), 0 0 50px rgba(0,0,0,0.8);
 }
-.niks-token-studio .canvas-container.ring-mode canvas#canvas-token {
+.niks-token-studio .canvas-container.ring-mode canvas[data-view="token"] {
     box-shadow: 0 0 0 2px var(--nts-canvas-edge-contrast);
 }
 .niks-token-studio .canvas-container canvas.nts-ring-preview {
@@ -285,6 +275,8 @@
     z-index: 20;
     pointer-events: none; /* Let clicks pass through to container */
 }
+.niks-token-studio .empty-state[hidden] { display: none; }
+.niks-token-studio .empty-state button { pointer-events: auto; margin-top: 10px; }
 .niks-token-studio .drop-message {
     text-align: center;
     color: var(--nts-text-muted);
@@ -321,7 +313,7 @@
 
 /* Right Column: Controls */
 .niks-token-studio .controls-column {
-    flex: 0 0 320px; /* Fixed width sidebar */
+    min-height: 0;
     display: flex;
     flex-direction: column;
     background: var(--nts-bg-panel);
@@ -428,10 +420,6 @@
     gap: 8px;
     width: 100%;
 }
-.niks-token-studio .slider-row.full-width {
-    padding: 5px 0;
-}
-
 /* Numeric Value Input */
 .niks-token-studio .val-input {
     width: 50px;
@@ -475,40 +463,39 @@
     letter-spacing: 0.5px;
 }
 
-.niks-token-studio .small-icon { color: #666; font-size: 10px; }
-
-/* Info Tip (Replacement for Sliders) */
-.niks-token-studio .info-tip {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    color: var(--nts-text-muted);
-    margin-top: 15px;
-    padding: 8px;
-    border: 1px dashed var(--nts-border);
-    border-radius: 6px;
-    opacity: 0.7;
-}
-.niks-token-studio .info-tip i { font-size: 12px; }
-.niks-token-studio .info-tip small { font-size: 11px; }
-
-/* FX Grid (Compact Style Tab) */
-.niks-token-studio .fx-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 15px;
-    margin-bottom: 10px;
-    align-items: end;
-}
-
 .niks-token-studio .color-row {
     display: flex;
     gap: 8px;
 }
-.niks-token-studio .color-row color-picker {
+
+/* Button rows and color fields next to a label */
+.niks-token-studio .nts-button-row,
+.niks-token-studio .nts-chroma-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+}
+.niks-token-studio .nts-button-row button:first-child,
+.niks-token-studio .nts-chroma-row .slider-row { flex: 1; }
+.niks-token-studio .nts-fx-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+.niks-token-studio .nts-color-row {
     flex: 1;
-    height: 28px;
+    align-items: center;
+    justify-content: space-between;
+}
+.niks-token-studio .nts-color-row input[type="color"] { flex: 0 0 50px; height: 25px; }
+.niks-token-studio .nts-chroma-row input[type="color"] { flex: 0 0 40px; }
+.niks-token-studio .nts-chroma-row .btn-xs,
+.niks-token-studio .nts-button-row .btn-xs,
+.niks-token-studio .nts-fx-row .btn-xs { flex: 0 0 auto; }
+.niks-token-studio .nts-separated {
+    margin-top: 15px;
+    padding-top: 10px;
+    border-top: 1px solid var(--nts-border);
 }
 
 /* Frame Selector */
@@ -576,95 +563,6 @@
 }
 .niks-token-studio .add-frame:hover { color: var(--nts-text); }
 
-
-
-.niks-token-studio .export-options {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
-}
-.niks-token-studio .action-card {
-    display: block;
-    cursor: pointer;
-    background: transparent;
-    border: none;
-    padding: 0;
-    width: 100%;
-    text-align: left;
-    transition: transform 0.1s;
-}
-.niks-token-studio .action-card:active {
-    transform: scale(0.98);
-}
-
-.niks-token-studio .card-content {
-    background: transparent;
-    border: none;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-    height: 100%;
-}
-
-.niks-token-studio .btn-visual {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    width: 100%;
-    padding: 10px 8px; /* Compact padding */
-    background: var(--nts-bg-panel);
-    border: 1px solid var(--nts-accent);
-    border-radius: 4px;
-    transition: all 0.2s;
-    box-shadow: 0 2px 5px rgba(0,0,0,0.2);
-}
-
-.niks-token-studio .action-card:hover .btn-visual {
-    background: var(--nts-accent);
-    color: #fff;
-    transform: translateY(-2px);
-    box-shadow: 0 4px 12px rgba(255,100,0,0.3);
-}
-
-.niks-token-studio .btn-visual i { 
-    font-size: 16px; 
-    color: var(--nts-accent);
-    margin: 0;
-    transition: color 0.2s; 
-}
-.niks-token-studio .action-card:hover .btn-visual i { color: #fff; }
-
-.niks-token-studio .btn-visual span { 
-    font-weight: 700; 
-    font-size: 12px; 
-    color: var(--nts-text); 
-    text-transform: uppercase;
-}
-.niks-token-studio .action-card:hover .btn-visual span { color: #fff; }
-
-
-/* Save Button */
-.niks-token-studio .save-btn {
-    width: 100%;
-    padding: 10px;
-    background: var(--nts-accent);
-    color: #fff;
-    border: none;
-    border-radius: 6px;
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    transition: background 0.2s;
-}
-.niks-token-studio .save-btn:hover { background: var(--nts-accent-hover); }
-
 /* Checkbox Label */
 .niks-token-studio .checkbox-label {
     display: flex;
@@ -724,7 +622,7 @@
     display: block;
 }
 
-.niks-token-studio button[data-action="toggle-popout"].active {
+.niks-token-studio button[data-tool="breakOut"].tool-toggle.active {
     background: var(--nts-accent);
     color: white;
     border-color: var(--nts-accent-hover);
@@ -733,7 +631,7 @@
 }
 
 /* The stronger glow fades on its own layer: animating opacity avoids repainting the button every frame */
-.niks-token-studio button[data-action="toggle-popout"].active::after {
+.niks-token-studio button[data-tool="breakOut"].tool-toggle.active::after {
     content: "";
     position: absolute;
     inset: 0;
@@ -868,6 +766,11 @@
     border-radius: 4px;
     cursor: pointer;
     border: 1px solid transparent;
+}
+.niks-token-studio .btn-xs.active {
+    background: var(--nts-accent);
+    border-color: var(--nts-accent);
+    color: #fff;
 }
 .niks-token-studio .btn-xs.danger {
     background: rgba(255, 0, 0, 0.1);

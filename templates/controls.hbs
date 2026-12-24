@@ -1,0 +1,181 @@
+{{!-- A slider with a number field. `data-setting` names what it changes (see `_applySetting`). --}}
+{{#*inline "slider"}}
+<input type="range" name="{{name}}" data-setting="{{name}}" min="{{min}}" max="{{max}}" step="{{step}}" value="{{value}}">
+{{/inline}}
+{{#*inline "number"}}
+<input type="number" class="val-input" name="{{name}}-number" data-setting="{{name}}" step="{{step}}" value="{{value}}">
+{{/inline}}
+{{#*inline "transforms"}}
+{{#each sliders}}
+<div class="control-group">
+    <label>{{localize label}} {{> number}}</label>
+    {{> slider}}
+</div>
+{{/each}}
+{{/inline}}
+
+<div class="controls-column">
+    <nav class="tabs-nav">
+        <a class="item {{#if (eq tab 'layers')}}active{{/if}}" data-action="setTab" data-tab-id="layers"><i class="fa-solid fa-sliders" inert></i> {{localize "niks-token-studio.TabEdit"}}</a>
+        <a class="item {{#if (eq tab 'effects')}}active{{/if}}" data-action="setTab" data-tab-id="effects"><i class="fa-solid fa-paintbrush" inert></i> {{localize "niks-token-studio.TabStyle"}}</a>
+    </nav>
+
+    <section class="tab-content">
+
+        {{!-- Layers --}}
+        <div class="tab {{#if (eq tab 'layers')}}active{{/if}}" data-tab-id="layers">
+            {{#if isToken}}
+            {{#each layers}}
+            <div class="slot-group {{#if active}}active-slot{{/if}} {{#if disabled}}disabled{{/if}}">
+                <label class="slot-header">
+                    <input type="radio" name="layer" value="{{id}}" {{#if active}}checked{{/if}} {{#if disabled}}disabled{{/if}}>
+                    <span><i class="{{icon}}" inert></i> {{localize label}}</span>
+                </label>
+                {{#if active}}
+                <div class="slot-content">
+                    {{#if (eq id "art")}}
+                    <div class="control-group">
+                        <button type="button" data-action="pickArt">
+                            <i class="fa-solid fa-circle-user" inert></i> {{localize "niks-token-studio.UploadPortrait"}}
+                        </button>
+                    </div>
+                    {{/if}}
+                    {{#if (eq id "background")}}
+                    <div class="control-group nts-button-row">
+                        <button type="button" data-action="pickBackground">
+                            <i class="fa-solid fa-upload" inert></i> {{localize "niks-token-studio.UploadImage"}}
+                        </button>
+                        <button type="button" class="btn-xs danger" data-action="removeBackground" data-tooltip="{{localize 'niks-token-studio.DeleteBackground'}}" aria-label="{{localize 'niks-token-studio.DeleteBackground'}}">
+                            <i class="fa-solid fa-trash" inert></i>
+                        </button>
+                    </div>
+                    {{/if}}
+                    {{> transforms sliders=@root.transforms}}
+                </div>
+                {{/if}}
+            </div>
+            {{/each}}
+            {{else}}
+            {{> transforms sliders=transforms}}
+            {{/if}}
+        </div>
+
+        {{!-- Effects --}}
+        <div class="tab {{#if (eq tab 'effects')}}active{{/if}}" data-tab-id="effects">
+            <div class="control-group {{#unless isToken}}disabled{{/unless}}">
+                <label>{{localize "niks-token-studio.FrameStyle"}}</label>
+                <div class="frame-selector">
+                    <div class="frame-item remove-frame" data-action="removeFrame" data-tooltip="{{localize 'niks-token-studio.RemoveFrame'}}">
+                        <i class="fa-solid fa-ban" inert></i>
+                    </div>
+                    <div class="frame-item trash-can" data-tooltip="{{localize 'niks-token-studio.TrashFrame'}}">
+                        <i class="fa-solid fa-trash" inert></i>
+                    </div>
+                    {{#each frames}}
+                    <div class="frame-item {{#if active}}active{{/if}}" draggable="true" data-action="selectFrame" data-path="{{path}}" data-tooltip="{{name}}">
+                        <img src="{{path}}" alt="{{name}}">
+                    </div>
+                    {{/each}}
+                    <div class="frame-item add-frame" data-action="pickFrame" data-tooltip="{{localize 'niks-token-studio.AddFrame'}}">
+                        <i class="fa-solid fa-plus" inert></i>
+                    </div>
+                </div>
+            </div>
+
+            <div class="control-group">
+                <label>{{localize "niks-token-studio.ToolsTitle"}}</label>
+                <div class="tools-grid">
+                    {{#each brushes}}
+                    <div class="tool-card {{#if active}}active{{/if}}">
+                        <div class="tool-header">
+                            <i class="{{icon}}" inert></i> {{localize label}}
+                            <button type="button" class="tool-toggle {{#if active}}active{{/if}}" data-action="toggleTool" data-tool="{{id}}" aria-pressed="{{#if active}}true{{else}}false{{/if}}">
+                                {{#if active}}{{localize "niks-token-studio.On"}}{{else}}{{localize "niks-token-studio.Off"}}{{/if}}
+                            </button>
+                        </div>
+                        <div class="tool-body {{#unless active}}disabled{{/unless}}">
+                            <div class="mode-switch">
+                                {{#each modes}}
+                                <button type="button" class="mode-btn {{#if active}}active{{/if}}" data-action="setToolMode" data-tool="{{../id}}" data-mode="{{id}}" data-tooltip="{{localize label}}" aria-label="{{localize label}}">
+                                    <i class="{{icon}}" inert></i>
+                                </button>
+                                {{/each}}
+                            </div>
+                            {{#if (eq id "breakOut")}}
+                            <div class="nts-preset-row">
+                                <span class="nts-preset-label">{{localize "niks-token-studio.Presets"}}</span>
+                                {{#each @root.presets}}
+                                <button type="button" class="mode-btn" data-action="breakOutPreset" data-preset="{{id}}" data-tooltip="{{localize hint}}" aria-label="{{localize label}}">
+                                    <i class="{{icon}}" inert></i>
+                                </button>
+                                {{/each}}
+                            </div>
+                            {{/if}}
+                            <div class="slider-row">
+                                {{#with size}}{{> slider}} {{> number}}{{/with}}
+                            </div>
+                            {{#if (eq id "paint")}}
+                            <div class="color-row nts-color-row">
+                                <label>{{localize "niks-token-studio.Color"}}</label>
+                                <input type="color" name="paintColor" data-setting="paintColor" value="{{@root.tools.paintColor}}">
+                            </div>
+                            {{/if}}
+                            {{#if clear}}
+                            <button type="button" class="btn-xs danger" data-action="clearLayer" data-buffer="{{id}}">
+                                <i class="fa-solid fa-trash" inert></i> {{localize clear}}
+                            </button>
+                            {{/if}}
+                        </div>
+                    </div>
+                    {{/each}}
+                </div>
+            </div>
+
+            <label>{{localize "niks-token-studio.ChromaKey"}}</label>
+            <div class="nts-chroma-row">
+                <input type="color" name="chromaColor" data-setting="chromaColor" value="{{tools.chromaColor}}" data-tooltip="{{localize 'niks-token-studio.Color'}}">
+                <button type="button" class="btn-xs {{#if isPicking}}active{{/if}}" data-action="pickColor" data-tooltip="{{localize 'niks-token-studio.PickColor'}}" aria-label="{{localize 'niks-token-studio.PickColor'}}" aria-pressed="{{#if isPicking}}true{{else}}false{{/if}}">
+                    <i class="fa-solid fa-eye-dropper" inert></i>
+                </button>
+                <div class="slider-row" data-tooltip="{{localize 'niks-token-studio.Tolerance'}}">
+                    {{#with tolerance}}{{> slider}} {{> number}}{{/with}}
+                </div>
+                <button type="button" class="btn-xs danger" data-action="removeColor" data-tooltip="{{localize 'niks-token-studio.ApplyChroma'}}" aria-label="{{localize 'niks-token-studio.ApplyChroma'}}">
+                    <i class="fa-solid fa-check" inert></i>
+                </button>
+            </div>
+
+            <div class="control-group nts-separated {{#unless isToken}}disabled{{/unless}}">
+                <label>{{localize "niks-token-studio.ActiveLayer"}}</label>
+                <div class="btn-group-row">
+                    {{#each layers}}
+                    <button type="button" class="btn-layer {{#if active}}active{{/if}} {{#if disabled}}disabled{{/if}}" data-action="setLayer" data-layer="{{id}}" {{#if disabled}}disabled{{/if}}>
+                        <i class="{{icon}}" inert></i> {{localize short}}
+                    </button>
+                    {{/each}}
+                </div>
+            </div>
+
+            <div class="control-group nts-fx-row">
+                <div class="color-row nts-color-row">
+                    <label>{{localize "niks-token-studio.ShadowColor"}}</label>
+                    <input type="color" name="shadowColor" data-setting="shadowColor" value="{{fx.shadowColor}}">
+                </div>
+                <div class="color-row nts-color-row">
+                    <label>{{localize "niks-token-studio.Background"}}</label>
+                    <input type="color" name="fill" data-setting="fill" value="{{fx.fill}}">
+                    <button type="button" class="btn-xs danger" data-action="removeFill" data-tooltip="{{localize 'niks-token-studio.RemoveBackgroundColor'}}" aria-label="{{localize 'niks-token-studio.RemoveBackgroundColor'}}">
+                        <i class="fa-solid fa-xmark" inert></i>
+                    </button>
+                </div>
+            </div>
+
+            <div class="control-group">
+                <label>{{localize "niks-token-studio.ShadowBlur"}}</label>
+                <div class="slider-row">
+                    {{#with shadowBlur}}{{> slider}} {{> number}}{{/with}}
+                </div>
+            </div>
+        </div>
+    </section>
+</div>

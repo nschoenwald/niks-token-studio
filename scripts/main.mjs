@@ -1,6 +1,6 @@
 import { MODULE_ID, DEFAULT_FRAME } from "./const.mjs";
 import { QuickTokenStudio } from "./token-studio.mjs";
-import { DEFAULT_STORAGE_FOLDER } from "./storage.mjs";
+import { DEFAULT_STORAGE_FOLDER, prepareStorageForPlayers } from "./storage.mjs";
 
 Hooks.once("init", () => {
     game.settings.register(MODULE_ID, "tokenLocation", {
@@ -23,7 +23,8 @@ Hooks.once("init", () => {
         config: true,
         type: String,
         filePicker: "folder",
-        default: DEFAULT_STORAGE_FOLDER
+        default: DEFAULT_STORAGE_FOLDER,
+        onChange: () => prepareStorageForPlayers()
     });
 
     game.settings.register(MODULE_ID, "outputResolution", {
@@ -50,6 +51,14 @@ Hooks.once("init", () => {
         default: {}
     });
 
+    // Changes to the frame list: frames added from files, and frames taken off it (see frames.mjs)
+    game.settings.register(MODULE_ID, "frameList", {
+        scope: "user",
+        config: false,
+        type: Object,
+        default: {}
+    });
+
     game.settings.register(MODULE_ID, "defaultFrame", {
         name: `${MODULE_ID}.settings.defaultFrame.Name`,
         hint: `${MODULE_ID}.settings.defaultFrame.Hint`,
@@ -61,17 +70,17 @@ Hooks.once("init", () => {
     });
 });
 
+Hooks.once("ready", () => prepareStorageForPlayers());
+
 /**
- * Token Studio needs the actor's owner and the right to upload files (it saves the finished images to the server).
+ * Token Studio needs the actor's owner, the right to upload files (it saves the finished images to the server) and
+ * the right to browse them (to pick images and to number the saved tokens).
  * @param {Actor} actor
  * @returns {boolean}
  */
 function canOpenStudio(actor) {
-    return (actor instanceof Actor) && actor.isOwner && game.user.can("FILES_UPLOAD");
-}
-
-function openStudio(actor) {
-    new QuickTokenStudio({ actor }).render({ force: true });
+    return (actor instanceof Actor) && actor.isOwner && game.user.can("FILES_UPLOAD")
+        && game.user.can("FILES_BROWSE");
 }
 
 const ACTION = "niksTokenStudioOpen";
@@ -87,6 +96,6 @@ Hooks.on("getHeaderControlsActorSheetV2", (app, controls) => {
         action: ACTION,
         icon: "fa-solid fa-user-pen",
         label: `${MODULE_ID}.OpenStudio`,
-        onClick: () => openStudio(app.document)
+        onClick: () => QuickTokenStudio.open(app.document)
     });
 });

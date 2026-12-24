@@ -13,7 +13,8 @@ import { loadImage } from "./image-loader.mjs";
  * - Order from the bottom: background, ring, token art.
  */
 
-const DEFAULT_SUBJECT_THICKNESS = 0.6666666; // TokenRing.#defaultSubjectThickness
+/** Also the scale Token Studio saves ring tokens with (times the padding), see save.mjs. */
+export const DEFAULT_SUBJECT_THICKNESS = 0.6666666; // TokenRing.#defaultSubjectThickness
 const WHITE = 0xFFFFFF;
 
 /** @type {Map<string, Promise<object>>} Loaded sprite sheets by path. */

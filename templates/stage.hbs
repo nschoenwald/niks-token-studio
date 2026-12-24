@@ -1,0 +1,64 @@
+{{!-- Rendered once: the canvases stay in place, `_syncStage` keeps the rest up to date --}}
+<div class="preview-stage">
+
+    <div class="empty-state" hidden>
+        <div class="drop-message">
+            <i class="fa-solid fa-cloud-arrow-up" inert></i>
+            <p>{{localize "niks-token-studio.DragDropMessage"}}</p>
+            <p>{{localize "niks-token-studio.OrDivider"}}</p>
+            <button type="button" data-action="pickArt">
+                <i class="fa-solid fa-folder-open" inert></i> {{localize "niks-token-studio.SelectImage"}}
+            </button>
+        </div>
+    </div>
+
+    <div class="view-controls">
+        <div class="view-toggle">
+            <button type="button" data-action="setView" data-view="portrait">
+                <i class="fa-solid fa-image-portrait" inert></i> {{localize "niks-token-studio.ViewAvatar"}}
+            </button>
+            <button type="button" data-action="setView" data-view="token">
+                <i class="fa-solid fa-circle-user" inert></i> {{localize "niks-token-studio.ViewToken"}}
+            </button>
+        </div>
+    </div>
+
+    <div class="view-options" data-for-view="portrait">
+        <label>{{localize "niks-token-studio.AspectRatio"}}:</label>
+        <select data-option="portraitRatio">
+            <option value="1">{{localize "niks-token-studio.RatioSquare"}}</option>
+            <option value="1.5">{{localize "niks-token-studio.RatioPortrait"}}</option>
+        </select>
+    </div>
+
+    <div class="view-options" data-for-view="token">
+        <label data-tooltip="{{localize 'niks-token-studio.ExportPaddingTitle'}}">{{localize "niks-token-studio.ExportPadding"}}:</label>
+        <select data-option="padding" data-tooltip="{{localize 'niks-token-studio.RingScaleTitle'}}">
+            <option value="1">{{localize "niks-token-studio.ScaleNone"}}</option>
+            <option value="1.2">{{localize "niks-token-studio.ScaleSmall"}}</option>
+            <option value="1.5">{{localize "niks-token-studio.ScaleMedium"}}</option>
+            <option value="2">{{localize "niks-token-studio.ScaleLarge"}}</option>
+        </select>
+        <label class="checkbox-label" data-tooltip="{{localize 'niks-token-studio.UseDynamicRingTitle'}}">
+            <input type="checkbox" data-option="useFoundryRing">
+            <span>{{localize "niks-token-studio.UseDynamicRing"}}</span>
+        </label>
+    </div>
+
+    <div class="canvas-stage">
+        <div class="canvas-container" data-for-view="portrait">
+            <canvas class="nts-canvas" data-view="portrait"></canvas>
+        </div>
+        <div class="canvas-container" data-for-view="token">
+            <canvas class="nts-ring-preview" hidden></canvas>
+            <canvas class="nts-canvas" data-view="token"></canvas>
+        </div>
+
+        {{!-- Follows the mouse while a brush is on --}}
+        <div class="nts-brush-cursor" hidden></div>
+
+        <button type="button" class="floating-btn" data-action="autoFit" data-tooltip="{{localize 'niks-token-studio.AutoFit'}}" aria-label="{{localize 'niks-token-studio.AutoFit'}}">
+            <i class="fa-solid fa-down-left-and-up-right-to-center" inert></i>
+        </button>
+    </div>
+</div>

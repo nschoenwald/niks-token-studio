@@ -132,6 +132,7 @@ async function decode(src) {
     const img = new Image();
     img.src = src;
     await img.decode();
+    if (!img.naturalWidth || !img.naturalHeight) throw new Error("The image has no size"); // Some SVGs
     return img;
 }
 

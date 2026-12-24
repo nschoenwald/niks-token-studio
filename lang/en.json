@@ -68,6 +68,7 @@
     "Color": "Color",
     "ChromaKey": "Remove a Color",
     "Tolerance": "Tolerance",
+    "PickColor": "Pick the color from the image: click a spot on the selected layer",
     "ApplyChroma": "Remove this color",
     "ActiveLayer": "Brushes work on",
     "LayerFrame": "Frame",
@@ -92,6 +93,8 @@
     "TokenOverwrite": "Overwrite",
     "TokenSaveNew": "Save as New File",
     "AvatarSaveFailed": "The portrait could not be saved.",
+    "SessionSaveFailed": "Your work in progress could not be saved.",
+    "SessionSaveFailedPlayer": "Your work in progress could not be saved. The storage folder may not exist yet: ask your GM to check it in the Token Studio settings.",
     "settings": {
       "tokenLocation": {
         "Name": "Token Location",

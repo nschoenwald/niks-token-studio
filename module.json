@@ -2,9 +2,9 @@
   "id": "niks-token-studio",
   "title": "Nik's Token Studio",
   "description": "Turn any portrait into a framed token or a cropped avatar right inside Foundry: position, scale and rotate the art, pick a frame, erase backgrounds, let parts of the art break out of the frame, and save straight to the actor.",
-  "version": "14.7.0",
+  "version": "14.8.0",
   "compatibility": {
-    "minimum": "14",
+    "minimum": "14.371",
     "verified": "14.371",
     "maximum": "14"
   },
@@ -41,8 +41,8 @@
         "id": "dnd5e",
         "type": "system",
         "compatibility": {
-          "minimum": "6.1.0",
-          "verified": "6.1.0",
+          "minimum": "6.1.2",
+          "verified": "6.1.2",
           "maximum": "6.1.99"
         }
       }

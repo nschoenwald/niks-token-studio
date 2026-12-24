@@ -1,5 +1,53 @@
 # Changelog
 
+## 14.8.0
+
+This version needs Foundry 14.371 and D&D 5e 6.1.2 or newer.
+
+**New**
+
+- **Pick a color from the image:** click the new eyedropper under **Remove a Color**, then a spot on the image, instead of guessing the color.
+- **Your frame list is remembered:** frames you add stay in the list for all actors, and frames you take off stay off.
+- **Autosave:** your work is saved about 30 seconds after a change, so reloading the browser no longer loses everything since you opened Token Studio.
+
+**No more lost work**
+
+- Images you drop or paste are kept when you close Token Studio. Before, they were only stored by **Save Token**.
+- Erased parts of the portrait are kept, too.
+- Erased parts of a background or frame no longer come back by themselves the next time you open Token Studio.
+- Closing the window right after opening it no longer drops your saved work.
+- If an image can't be loaded, the current one stays. If it can't be loaded the next time, Token Studio shows the actor's portrait instead of an empty window, and keeps your art until you start working on the portrait.
+- Changing the **Token Resolution** no longer shifts or shrinks what you already set up.
+- Copied actors, unlinked tokens and copied worlds no longer share their erased areas with the original.
+- Token Studio tells you when your work couldn't be saved.
+
+**Correct tokens**
+
+- Saving a token while the Eraser is on no longer leaves out the fill color.
+- Saved tokens look smoother: large art was scaled down with jagged edges.
+- Saving a token turns off random token images for that actor, so new tokens always show the saved one.
+- Saving from an unlinked token's sheet updates just that token.
+
+**Better tools**
+
+- Only one brush is on at a time. Before, Paint could stay on while you used the Eraser.
+- Fast brush strokes have no gaps, and a single click leaves a dot.
+- **Fit Image** and **Remove a Color** work on the layer you selected. A background is fitted so it fills the circle.
+- Fill and shadow in the Portrait view change the portrait instead of the token.
+- Pasting an image only reaches Token Studio while it's the active window.
+- Clicking through frames quickly always ends on the last one you clicked.
+- Bringing erased parts back no longer makes half-transparent areas solid.
+- **Remove a Color** with a tolerance of 0 removes exactly that color. Before, it did nothing.
+- Position fields take values beyond 500.
+- Each actor has one Token Studio window, and the Effects tab keeps its scroll position.
+
+**Performance**
+
+- Dropped backgrounds are saved as files instead of inside the actor, which made some actors many megabytes large. Actors that have this are cleaned up the next time you open and close Token Studio for them.
+- Smoother switching between tools and layers, and saving a token updates the actor only once.
+
+**For players:** Token Studio now also needs the permission to browse files, and a GM's client creates the storage folder for them.
+
 ## 14.7.0
 
 - **Overwrite or save a new file:** when a token of the portrait is already saved, **Save Token** asks whether to overwrite it or save a new file with the next number (for example `Goblin Boss-token-2.webp` after `Goblin Boss-token-1.webp`). Overwrite replaces the file the actor's token uses, or the newest one, and every player sees the new image right away. Closing the dialog saves nothing.

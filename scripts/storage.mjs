@@ -64,11 +64,17 @@ export function storageFolder() {
     return parseLocation(value, { isFolder: true }) ?? parseLocation(DEFAULT_STORAGE_FOLDER, { isFolder: true });
 }
 
+/** Folders already created or checked since the page loaded. */
+const ensured = new Set();
+
 /**
- * Create the folder and its parents. Existing folders are fine.
+ * Create the folder and its parents. Existing folders are fine. Foundry only lets Assistant GMs and GMs create
+ * folders, so for everyone else the folder has to exist already (see `prepareStorageForPlayers`).
  * @param {StorageTarget} target
  */
 export async function ensureFolder(target) {
+    const key = [target.source, target.bucket, target.path].join(":");
+    if (ensured.has(key) || !game.user.hasRole("ASSISTANT")) return;
     const FP = filePicker();
     let current = "";
     for (const part of target.path.split("/").filter(Boolean)) {
@@ -79,6 +85,40 @@ export async function ensureFolder(target) {
             // The folder already exists
         }
     }
+    ensured.add(key);
+}
+
+/**
+ * Create the storage folder when there are players who may use Token Studio but can't create folders. Runs for the
+ * active GM.
+ */
+export async function prepareStorageForPlayers() {
+    if (!game.users.activeGM?.isSelf) return;
+    if (game.users.some(u => !u.hasRole("ASSISTANT") && u.can("FILES_UPLOAD"))) await ensureFolder(storageFolder());
+}
+
+/**
+ * Upload a file to the storage folder (portraits, uploaded art, work in progress).
+ * @param {File} file
+ * @returns {Promise<string>} The stored path.
+ */
+export async function uploadToStorage(file) {
+    const target = storageFolder();
+    await ensureFolder(target);
+    return uploadTo(target, file);
+}
+
+/**
+ * @param {HTMLCanvasElement} canvas
+ * @param {string} name       File name; its extension (`.webp` or `.png`) sets the format.
+ * @param {number} [quality]  For WebP.
+ * @returns {Promise<File>}
+ */
+export async function canvasToFile(canvas, name, quality) {
+    const type = `image/${name.split(".").pop()}`;
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, type, quality));
+    if (!blob) throw new Error(`Could not create the image ${name}`);
+    return new File([blob], name, { type });
 }
 
 /**

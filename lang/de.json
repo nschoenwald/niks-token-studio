@@ -68,6 +68,7 @@
     "Color": "Farbe",
     "ChromaKey": "Farbe entfernen",
     "Tolerance": "Toleranz",
+    "PickColor": "Farbe aus dem Bild aufnehmen: Klicke auf eine Stelle der gewählten Ebene",
     "ApplyChroma": "Diese Farbe entfernen",
     "ActiveLayer": "Pinsel wirken auf",
     "LayerFrame": "Rahmen",
@@ -92,6 +93,8 @@
     "TokenOverwrite": "Überschreiben",
     "TokenSaveNew": "Als neue Datei speichern",
     "AvatarSaveFailed": "Das Porträt konnte nicht gespeichert werden.",
+    "SessionSaveFailed": "Deine begonnene Arbeit konnte nicht gespeichert werden.",
+    "SessionSaveFailedPlayer": "Deine begonnene Arbeit konnte nicht gespeichert werden. Vielleicht gibt es den Speicherordner noch nicht: Bitte deine Spielleitung, ihn in den Einstellungen von Token Studio zu prüfen.",
     "settings": {
       "tokenLocation": {
         "Name": "Speicherort für Tokens",
